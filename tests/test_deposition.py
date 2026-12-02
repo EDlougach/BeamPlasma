@@ -50,3 +50,15 @@ class NeutralDepositionTests(unittest.TestCase):
         second = self.trace.deposit(tracks, 1e6, 1e-14, lambda rho: .7)
         self.assertGreater(second.captured_w / second.injected_w, first.captured_w / first.injected_w)
         self.assertTrue(np.all(first.pitch[np.isfinite(first.pitch)] < 0))
+
+    def test_capture_is_stable_under_ray_step_refinement(self):
+        equilibrium = MillerEquilibrium(MillerBoundary(.65, .35, 2.2, -.4), 1e6, 1.5)
+        edge = np.linspace(0.0, 1.0, 26)
+        rays = [(Ray(.51, .02, 12, 1), .65), (Ray(.46, -.05, 12, 1), .35)]
+        captured = []
+        for resolution in (64, 128, 256):
+            trace = FluxTrace(equilibrium, edge, samples_per_minor_radius=resolution)
+            data = trace.deposit(trace.sample(rays), 1.0, 1e-14,
+                                 lambda rho: .8 * (1.0 - rho**2)**.56)
+            captured.append(data.captured_w)
+        np.testing.assert_allclose(captured[:2], captured[2], rtol=2e-4)

@@ -28,7 +28,7 @@ The package uses signed poloidal flux ψ in Wb/rad with B_R = −∂ψ/∂Z / R 
 
 - `MillerEquilibrium(boundary, plasma_current_A, toroidal_field_T)` uses quadratic flux in the minor-radius ratio, normalized to the specified signed current by the circulation of the magnetic field at the LCFS. It assumes constant F.
 - `CalculatedEquilibrium.from_boundary(boundary, plasma_current_A, toroidal_field_T)` solves the reduced fixed-boundary equation with current density proportional to 1 − ψ_N, normalized to the supplied signed current. The finite-difference stencil places exterior Dirichlet values at the Miller LCFS intersections. The model assumes constant F and does not infer a discharge from a measurement.
-- `GEQDSKEquilibrium.from_file(path, flux_scale=1.0)` reads explicit LCFS and limiter points separately, retains the signed F profile, and uses the grid as supplied. Set `flux_scale` to ±1 for Wb/rad or ±1/(2π) for Wb, following the source file convention. The package contains only synthetic test fixtures. The earlier EQDSK_trans source audit informed the choice of interfaces.
+- `GEQDSKEquilibrium.from_file(path, flux_scale=1.0)` reads explicit LCFS and limiter points separately, retains the signed F and supplied safety-factor profiles, and uses the grid as supplied. Set `flux_scale` to ±1 for Wb/rad or ±1/(2π) for Wb, following the source file convention. The package contains only synthetic test fixtures. The earlier EQDSK_trans source audit informed the choice of interfaces.
 
 ## Neutral deposition
 

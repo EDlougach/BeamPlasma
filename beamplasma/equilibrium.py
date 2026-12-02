@@ -8,6 +8,18 @@ from numpy.typing import ArrayLike, NDArray
 MU0 = 4.0e-7 * np.pi
 
 
+def field_line_safety_factor(r, z, field, current):
+    """Estimate q with the sign of B_phi relative to the toroidal current."""
+    br, bt, bz = field
+    bp = np.hypot(br, bz)
+    if current == 0.0 or not np.all(np.isfinite(bp) & (bp > 0.0)):
+        return np.nan
+    integrand = bt / (r * bp)
+    length = np.hypot(np.diff(r), np.diff(z))
+    return float(np.sign(current) * np.dot(0.5 * (integrand[1:] + integrand[:-1]), length)
+                 / (2.0 * np.pi))
+
+
 class Boundary(Protocol):
     """Last closed flux surface in cylindrical R–Z coordinates in metres."""
 

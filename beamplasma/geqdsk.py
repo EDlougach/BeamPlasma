@@ -100,6 +100,7 @@ class GEQDSKEquilibrium(GridEquilibrium):
         result = cls(PolygonBoundary(*geometry[:n_edge].T), data)
         result.plasma_current_A = float(values[10])
         result.limiter = geometry[n_edge:]
+        result.q_profile = values[20 + nr * (4 + nz):].copy()
         if result.axis_flux_residual > 0.05 or result.edge_max_residual > 0.15:
             raise ValueError("G-EQDSK axis or LCFS flux is inconsistent with its flux grid")
         return result

@@ -70,6 +70,7 @@ class EquilibriumProviderTests(unittest.TestCase):
             np.testing.assert_allclose(eq.rho([1.0, 1.2, 1.5], 0.0), [0.0, 0.5, np.nan], atol=1e-8)
             np.testing.assert_allclose(eq.field(1.2, 0.1), [1.25/1.2, -1.5/1.2, -2.5/1.2], atol=1e-7)
             self.assertLess(eq.edge_max_residual, 1e-7)
+            np.testing.assert_array_equal(eq.q_profile, 1.0)
             self.assertEqual(len(eq.limiter), 1)
             volumes = eq.enclosed_volume(np.linspace(0, 1, 26))
             self.assertTrue(np.all(np.diff(volumes) > 0))
