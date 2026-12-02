@@ -8,7 +8,7 @@ version = "0.1.0.dev0"
 description = "Axisymmetric equilibrium geometry for neutral beam calculations"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.26"]
+dependencies = ["numpy>=1.26", "scipy>=1.11", "contourpy>=1.1"]
 
 [tool.setuptools]
 packages = ["beamplasma"]

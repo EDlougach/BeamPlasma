@@ -1,10 +1,12 @@
 """An analytical family of nested, geometrically similar Miller surfaces."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import operator
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+
+from .equilibrium import MU0
 
 
 # Quadrature over the right half of the unit circle before shaping.
@@ -91,9 +93,24 @@ def _validate_rho(rho: ArrayLike) -> NDArray[np.float64]:
 
 @dataclass(frozen=True)
 class MillerEquilibrium:
-    """Geometry-only equilibrium with rho equal to the surface minor-radius ratio."""
+    """Similar surfaces with quadratic flux and constant R B_phi."""
 
     boundary: MillerBoundary
+    plasma_current_A: float = 0.0
+    toroidal_field_T: float = 0.0
+    _flux_scale: float = field(init=False, repr=False)
+
+    def __post_init__(self):
+        if not np.all(np.isfinite((self.plasma_current_A, self.toroidal_field_T))):
+            raise ValueError("Current and toroidal field must be finite")
+        # Normalize the quadratic flux by Ampère's law on the LCFS.
+        theta = np.linspace(0.0, 2.0 * np.pi, 721)[:-1]
+        c, s = np.cos(theta), np.sin(theta)
+        r = self.boundary.major_radius + self.boundary.minor_radius * np.cos(
+            theta + self.boundary._alpha * s)
+        r_theta, z_theta, det = self._surface_derivatives(c, s)
+        integral = 2.0 * np.pi * np.mean((r_theta**2 + z_theta**2) / (det * r))
+        object.__setattr__(self, "_flux_scale", MU0 * self.plasma_current_A / (2.0 * integral))
 
     @property
     def axis(self) -> tuple[float, float]:
@@ -151,3 +168,36 @@ class MillerEquilibrium:
         volume = (4.0 * np.pi * boundary.elongation * a ** 2
                   * (boundary.major_radius * area_term - a * shift_term))
         return np.asarray(volume)
+
+    def _surface_derivatives(self, c, s):
+        boundary = self.boundary
+        alpha = boundary._alpha
+        shift = alpha * s
+        cos_phi = c * np.cos(shift) - s * np.sin(shift)
+        sin_phi = s * np.cos(shift) + c * np.sin(shift)
+        r_rho = boundary.minor_radius * cos_phi
+        z_rho = boundary.elongation * boundary.minor_radius * s
+        # These are derivatives with respect to theta divided by rho.
+        r_theta = -boundary.minor_radius * sin_phi * (1.0 + alpha * c)
+        z_theta = boundary.elongation * boundary.minor_radius * c
+        return r_theta, z_theta, r_rho * z_theta - z_rho * r_theta
+
+    def psi(self, r: ArrayLike, z: ArrayLike) -> NDArray[np.float64]:
+        return self._flux_scale * (1.0 - self.rho(r, z)**2)
+
+    def field(self, r: ArrayLike, z: ArrayLike) -> tuple[NDArray[np.float64], ...]:
+        rho = self.rho(r, z)
+        return self.field_at_rho(r, z, rho)
+
+    def field_at_rho(self, r: ArrayLike, z: ArrayLike, rho: ArrayLike):
+        """Evaluate the field when the analytical radial label is already known."""
+        x, y = self.boundary._normalized_coordinates(r, z)
+        safe_rho = np.where(rho == 0.0, 1.0, rho)
+        s = np.clip(y / safe_rho, -1.0, 1.0)
+        shift = self.boundary._alpha * s
+        c = np.clip((x / safe_rho + s * np.sin(shift)) / np.cos(shift), -1.0, 1.0)
+        r_theta, z_theta, det = self._surface_derivatives(c, s)
+        radius = np.where(np.isfinite(rho), r, np.nan)
+        grad_scale = -2.0 * self._flux_scale * rho / (det * radius)
+        return (grad_scale * r_theta, self.toroidal_field_T * self.axis[0] / radius,
+                grad_scale * z_theta)

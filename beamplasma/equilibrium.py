@@ -5,6 +5,8 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
+MU0 = 4.0e-7 * np.pi
+
 
 class Boundary(Protocol):
     """Last closed flux surface in cylindrical R–Z coordinates in metres."""
@@ -53,4 +55,12 @@ class Equilibrium(Protocol):
 
     def enclosed_volume(self, rho: ArrayLike) -> NDArray[np.float64]:
         """Return the enclosed toroidal volume in cubic metres for labels in [0, 1]."""
+        ...
+
+    def psi(self, r: ArrayLike, z: ArrayLike) -> NDArray[np.float64]:
+        """Return signed poloidal flux in Wb/rad. Outside the LCFS return NaN."""
+        ...
+
+    def field(self, r: ArrayLike, z: ArrayLike) -> tuple[NDArray[np.float64], ...]:
+        """Return signed (B_R, B_phi, B_Z) in tesla. Outside the LCFS return NaN."""
         ...
