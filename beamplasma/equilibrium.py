@@ -1,0 +1,56 @@
+"""Geometry interface shared by axisymmetric equilibrium providers."""
+
+from typing import Protocol
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+
+class Boundary(Protocol):
+    """Last closed flux surface in cylindrical R–Z coordinates in metres."""
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        """Return (R_min, R_max, Z_min, Z_max)."""
+        ...
+
+    def contour(self, n_points: int = 400) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Sample ordered R and Z arrays with the closing point included."""
+        ...
+
+    def contains(self, r: ArrayLike, z: ArrayLike) -> NDArray[np.bool_]:
+        """Test broadcast R and Z arrays, including the edge."""
+        ...
+
+
+class Equilibrium(Protocol):
+    """Axis, boundary and geometric radial coordinate for flux surfaces."""
+
+    @property
+    def boundary(self) -> Boundary:
+        """Return the authoritative last closed flux surface."""
+        ...
+
+    @property
+    def axis(self) -> tuple[float, float]:
+        """Return the magnetic axis coordinates (R, Z) in metres."""
+        ...
+
+    @property
+    def radial_coordinate(self) -> str:
+        """Identify the definition of the provider's radial label."""
+        ...
+
+    def rho(self, r: ArrayLike, z: ArrayLike) -> NDArray[np.float64]:
+        """Return the provider's radial label, with NaN outside its boundary."""
+        ...
+
+    def surface(
+        self, rho: float, n_points: int = 400
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """Sample a closed contour at a label in [0, 1]."""
+        ...
+
+    def enclosed_volume(self, rho: ArrayLike) -> NDArray[np.float64]:
+        """Return the enclosed toroidal volume in cubic metres for labels in [0, 1]."""
+        ...
