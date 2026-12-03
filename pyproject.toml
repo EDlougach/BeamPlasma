@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "beamplasma"
-version = "0.1.0.dev2"
+version = "0.1.0.dev3"
 description = "Axisymmetric equilibrium geometry for neutral beam calculations"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,3 +12,6 @@ dependencies = ["numpy>=1.26", "scipy>=1.11", "contourpy>=1.1"]
 
 [tool.setuptools]
 packages = ["beamplasma"]
+
+[tool.setuptools.package-data]
+beamplasma = ["HOTJASS-LICENSE"]

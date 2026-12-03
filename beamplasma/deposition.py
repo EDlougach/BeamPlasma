@@ -143,21 +143,21 @@ class FluxTrace:
         xi = np.clip(xi, -1.0, 1.0)
         result = []
         offset = 0
-        for ray, weight, intervals, post, ds, _ in tracks:
+        for ray, weight, intervals, post, ds, distance in tracks:
             index = slice(offset, offset + len(ds))
-            result.append(RaySamples(ray, weight, intervals, post, ds, rho[index], xi[index]))
+            result.append(RaySamples(ray, weight, intervals, post, ds, rho[index], xi[index], distance))
             offset = index.stop
         return result
 
-    def deposit(self, tracks, power_w, energy_j, attenuation):
-        """Apply local attenuation coefficients [1/m] to one monoenergetic component."""
+    def deposit(self, tracks, power_w, energy_j, attenuation, *, prompt_loss=None):
+        """Apply local attenuation [1/m] and optional per-birth prompt loss."""
         if not np.isfinite(power_w) or power_w < 0.0 or not np.isfinite(energy_j) or energy_j <= 0.0:
             raise ValueError("Neutral beam requires nonnegative power and positive energy")
         bins = len(self.edges) - 1
         absorbed = np.zeros(bins)
         pitch_weight = np.zeros(bins)
         pitch_power = np.zeros(bins)
-        transmitted = intercepted = 0.0
+        transmitted = intercepted = lost_power = 0.0
         for track in tracks:
             launched = power_w * track.weight
             plasma = np.isfinite(track.rho)
@@ -168,9 +168,14 @@ class FluxTrace:
                 raise ValueError("Neutral attenuation must be finite and nonnegative")
             tau = np.r_[0.0, np.cumsum(dtau)]
             births = launched * np.exp(-tau[:-1]) * -np.expm1(-dtau)
+            xi = track.pitch[plasma]
+            if prompt_loss is not None and births.size:
+                r, z = track.ray.position(track.distance[plasma])
+                probability = np.clip(prompt_loss(rho, r, z, xi), 0.0, 1.0)
+                lost_power += float(np.dot(births, probability))
+                births = births * (1.0 - probability)
             shell = np.minimum(np.searchsorted(self.edges, rho, side="right") - 1, bins - 1)
             absorbed += np.bincount(shell, weights=births, minlength=bins)
-            xi = track.pitch[plasma]
             known = np.isfinite(xi)
             pitch_weight += np.bincount(shell[known], weights=births[known], minlength=bins)
             pitch_power += np.bincount(shell[known], weights=births[known] * xi[known], minlength=bins)
@@ -182,7 +187,7 @@ class FluxTrace:
         averaged_pitch = np.divide(pitch_power, pitch_weight, out=np.full(bins, np.nan),
                                    where=pitch_weight > 0.0)
         return ComponentDeposition(power_w, float(transmitted), float(intercepted), absorbed,
-                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch)
+                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power)
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,7 @@ class RaySamples:
     ds: np.ndarray
     rho: np.ndarray
     pitch: np.ndarray
+    distance: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -204,7 +210,8 @@ class ComponentDeposition:
     absorbed_w: np.ndarray
     birth_rate_m3_s: np.ndarray
     pitch: np.ndarray
+    prompt_lost_w: float = 0.0
 
     @property
     def captured_w(self):
-        return float(self.absorbed_w.sum())
+        return float(self.absorbed_w.sum()) + self.prompt_lost_w

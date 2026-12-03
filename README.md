@@ -42,3 +42,18 @@ HI-FNS supplies the hotjass v0.9.0 aperture weights and stopping cross sections 
 python -m pip install .
 python -m unittest discover -s tests -v
 ```
+
+## Stationary operating points
+
+`beamplasma.operating_point.EquilibriumModel(model, provider)` accepts a
+`hotjass.core.HotJassModel` from hotjass 0.9.0. Install that optional dependency
+in the calling application's environment. Providers are `analytical_miller`
+and `calculated_2d`. Call `operating_point()` to solve and
+`current_drive(point)` for NBCD and bootstrap diagnostics. Radial profiles are
+tabulated in the square root of the enclosed volume fraction.
+
+The coupling traces neutral birth and pitch through the equilibrium, then
+uses the existing stopping fits at their 10 keV reference temperature and the
+analytical prompt, delayed and CX loss models. Thermal and fast-ion
+integrals use the selected equilibrium volume. The stationary-balance and
+current modules adapt hotjass 0.9.0 under the bundled Apache-2.0 license.
