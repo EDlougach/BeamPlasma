@@ -33,6 +33,7 @@ def solve_operating_point(
     aux_e_source_w: float = 0.0,
     aux_i_source_w: float = 0.0,
     cx_loss_fraction_override: list[dict] | None = None,
+    prescribed_profiles=None,
 ) -> OperatingPoint:
     """Solve the stationary balance with a prepared equilibrium beam source."""
     tau_Ei_s = tau_E_s if tau_Ei_s is None else tau_Ei_s
@@ -78,6 +79,16 @@ def solve_operating_point(
         sh_n = sh_te = sh_ti = 0.0
     ne_bal = ne0_m3 / pk_n          # density seen by the energy balance & tau_E scalings
     ne_axis = ne0_m3               # on-axis density (== ne0_m3; the input, in profile mode)
+    if prescribed_profiles is not None:
+        rho_input, ne_input, te_input, ti_input = prescribed_profiles
+        base_grid = np.linspace(0.0, 1.0, 121)
+        at_input_node = np.isclose(base_grid[:, None], rho_input, atol=1e-10, rtol=0).any(axis=1)
+        rho_fixed = np.sort(np.r_[rho_input, base_grid[~at_input_node]])
+        ne_r, te_fixed, ti_fixed = (np.interp(rho_fixed, rho_input, x)
+                                    for x in (ne_input, te_input, ti_input))
+        ne_bal, te_fixed_mean, ti_fixed_mean = (physics.profile_volume_average(x, rho_fixed)
+                                               for x in (ne_r, te_fixed, ti_fixed))
+
 
     # Apply capture, prompt orbit loss and CX in that order.
     f_capture_list: list[float] = []
@@ -192,7 +203,10 @@ def solve_operating_point(
         rho_g = np.linspace(0.0, 1.0, 121)
         base = np.maximum(1.0 - rho_g ** 2, 0.0)
         n_shape, te_shape, ti_shape = base ** (2.0 * sh_n), base ** (2.0 * sh_te), base ** (2.0 * sh_ti)
-        ne_r = ne_axis * n_shape
+        if prescribed_profiles is None:
+            ne_r = ne_axis * n_shape
+        else:
+            rho_g = rho_fixed
         dep = [beam_source.profile(index, rho_g, V) for index in range(len(useful_beams))]
         births = [d[0] for d in dep]
         pitches = [d[1] for d in dep]
@@ -218,14 +232,14 @@ def solve_operating_point(
             key = float(Te_bal_keV)
             if key not in dl_cache:
                 dl_cache.clear()
-                te_r = Te_bal_keV * pk_te * te_shape
+                te_r = Te_bal_keV * pk_te * te_shape if prescribed_profiles is None else te_fixed
                 dl_cache[key] = [physics.delayed_loss_survival(t, b.Eb_keV, te_r, b.species, bt,
                                                                config.delayed_loss_factor)
                                  for t, b, bt in zip(dl_tables, useful_beams, dl_beta)]
             return dl_cache[key]
 
         def nb_profiles(Te_bal_keV: float) -> list:
-            te_r = Te_bal_keV * pk_te * te_shape
+            te_r = Te_bal_keV * pk_te * te_shape if prescribed_profiles is None else te_fixed
             dl = dl_of_te(Te_bal_keV)
             out = []
             for j, (b, h, S) in enumerate(zip(useful_beams, births, rates)):
@@ -268,7 +282,7 @@ def solve_operating_point(
             nb_model = nb_of_te_flat
 
     P_ei_w = 0.0
-    if config.enable_equipartition:
+    if config.enable_equipartition and prescribed_profiles is None:
         # Coupled solve: Te and Ti (and hence P_e_w/P_i_w, which stay the
         # pure BEAM heating split -- P_ei_w is the separate equipartition
         # exchange) all come out of one nested-bisection call.
@@ -277,7 +291,10 @@ def solve_operating_point(
                                      ee_source_w, ei_source_w, nb_of_te=nb_model,
                                      heat_loss_of_te=heat_loss_model)
     else:
-        Te_keV = _solve_te_keV(ne_bal, useful_beams, tau_E_s, V, ee_source_w, heat_loss_model)
+        if prescribed_profiles is None:
+            Te_keV = _solve_te_keV(ne_bal, useful_beams, tau_E_s, V, ee_source_w, heat_loss_model)
+        else:
+            Te_keV, Ti_keV = te_fixed_mean, ti_fixed_mean
 
         Le_list = []
         Li_list = []
@@ -304,6 +321,10 @@ def solve_operating_point(
             nb0_total = nb_model(Te_keV)
 
         n_thermal = _n_sum_for_ne(ne_bal, config.Zeff) - nb0_total
+        if prescribed_profiles is not None and config.enable_equipartition:
+            P_ei_w = sum(physics.equipartition_power_w(
+                fraction * max(n_thermal, 0.0), Te_keV, Ti_keV, ne_bal, species, V)
+                for species, fraction in (("H", config.mix_H), ("D", config.mix_D), ("T", config.mix_T)))
 
     P_delayed_loss_w = 0.0
     f_dl_list: list[float] = []
@@ -337,7 +358,7 @@ def solve_operating_point(
             ),
         )
 
-    if not config.enable_equipartition:
+    if prescribed_profiles is None and not config.enable_equipartition:
         P_i_total_w = P_i_w + ei_source_w
         if config.tau_Ei_mode in ("neoclassical", "neoclassical_arbA"):
             Ti_keV, tau_Ei_s = _solve_ti_neoclassical_keV(P_i_total_w, n_thermal, V, config)
@@ -353,6 +374,8 @@ def solve_operating_point(
     # exactly and every result below is byte-identical to before.
     Te0_keV = Te_keV * pk_te
     Ti0_keV = Ti_keV * pk_ti
+    if prescribed_profiles is not None:
+        Te0_keV, Ti0_keV = te_input[0], ti_input[0]
     nD0_axis = nD0 * pk_n
     nT0_axis = nT0 * pk_n
 
@@ -464,6 +487,8 @@ def solve_operating_point(
         nD_r, nT_r = config.mix_D * n_th_r, config.mix_T * n_th_r
         te_r = Te_keV * pk_te * te_shape
         ti_r = Ti_keV * pk_ti * ti_shape
+        if prescribed_profiles is not None:
+            te_r, ti_r = te_fixed, ti_fixed
         pf_thermal, dens_th = physics.thermal_fusion_power_from_profiles(rho_g, nD_r, nT_r, ti_r, V)
         pf_dd_thermal, dd_thermal_neutrons, dens_ddth = physics.thermal_dd_fusion_power_from_profiles(
             rho_g, nD_r, ti_r, V)
@@ -582,6 +607,13 @@ def solve_operating_point(
         temperature_peaking_i=sh_ti,
     )
     u_fast = physics.fast_ion_energy_density(nb0_total, avg_fast_energy)
+    if prescribed_profiles is not None:
+        u_thermal = 1.5 * 1e3 * physics.E_CHARGE * physics.profile_volume_average(
+            ne_r * te_fixed + n_th_r * ti_fixed, rho_fixed)
+        pressure_anisotropic_pa = (2.0 / 3.0) * u_thermal
+        pressure_pa = pressure_anisotropic_pa + (1.0 - config.fast_ion_mean_pitch2) * u_fast
+        beta_t = physics.compute_beta_t(pressure_pa, config.Bt0)
+        beta_t_anisotropic = physics.compute_beta_t(pressure_anisotropic_pa, config.Bt0)
     R = u_fast / u_thermal if u_thermal > 0.0 else float("inf")
 
     return OperatingPoint(

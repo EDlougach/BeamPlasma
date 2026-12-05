@@ -58,7 +58,7 @@ class _CurrentSurfaces:
 
 
 class _BeamSource:
-    def __init__(self, model, config, beams, density):
+    def __init__(self, model, config, beams, density, density_profile=None):
         self.edges = model.trace.edges
         self.centres = (model.volume_radius(self.edges[:-1]) + model.volume_radius(self.edges[1:])) * 0.5
         self.shell_volume = model.trace.shell_volume_m3
@@ -73,7 +73,8 @@ class _BeamSource:
                     zip(rays, weights), model.post_radius,
                     current_relative_sign=config.ip_sign * config.bt_sign,
                 )
-            attenuation = model.attenuation(beam, density)
+            attenuation = (model.attenuation(beam, density) if density_profile is None else
+                           model.attenuation(beam, density, density_profile))
             loss = self._prompt_loss(model, config, beam)
             deposited = model.trace.deposit(
                 tracks.get(beam.group, ()) if beam.P_NB_W > 0.0 else (),
@@ -209,13 +210,15 @@ class EquilibriumModel(HotJassModel):
                 for u, v in zip(du, dv)]
         return central, weights, rays
 
-    def attenuation(self, beam, density):
+    def attenuation(self, beam, density, density_profile=None):
         p = self.plasma
         stopping = "riviere" if beam.shine_through_model == "manual" else beam.shine_through_model
         sigma = physics.stopping_cross_section_m2(
             beam.Eb_keV / physics.beam_mass_number(beam.species), stopping, density * 1e-6,
             10.0, p.effective_charge, species=beam.species,
         )
+        if density_profile is not None:
+            return lambda rho: density_profile(self.volume_radius(rho)) * sigma
         exponent = 2.0 * p.density_peaking if p.profile_averaging else 0.0
         return lambda rho: density * (1.0 - self.volume_radius(rho) ** 2) ** exponent * sigma
 
@@ -252,6 +255,48 @@ class EquilibriumModel(HotJassModel):
                         vertical_angle_deg=beam.vertical_angle_deg)
         _, _, rays = self.rays(spec)
         return np.asarray([bool(self.trace.intervals(ray, self.post_radius)[0]) for ray in rays])
+
+    def prescribed_profile_point(self, rho, ne_m3, te_keV, ti_keV):
+        """Evaluate a fixed thermal background on the normalized volume radius."""
+        profiles = tuple(np.asarray(values, dtype=float) for values in (rho, ne_m3, te_keV, ti_keV))
+        rho, ne, te, ti = profiles
+        if (rho.ndim != 1 or rho.size < 2 or rho[0] != 0.0 or rho[-1] != 1.0
+                or not np.all(np.diff(rho) > 1e-10) or not np.isfinite(rho).all()
+                or any(values.shape != rho.shape or not np.isfinite(values).all()
+                       or values[0] <= 0 or np.any(values[:-1] <= 0) or values[-1] < 0
+                       for values in (ne, te, ti))):
+            raise ValueError("Invalid prescribed thermal profiles")
+        config = replace(self._tokamak_config(), profile_averaging=True,
+                         density_peaking=0.0, temperature_peaking=0.0, temperature_peaking_i=0.0,
+                         enable_alpha_heating=False)
+        beams = self._beam_specs()
+        source = _BeamSource(self, config, beams, ne[0], lambda r: np.interp(r, rho, ne))
+        cx = None
+        if config.cx_model != "manual_fraction":
+            if config.cx_model == "penetration":
+                ne_edge = np.interp(0.95, rho, ne)
+                n0_profile = physics.neutral_penetration_profile(
+                    rho, ne, physics.profile_volume_average(te, rho),
+                    physics.profile_volume_average(ti, rho), config.geometry.minor_radius,
+                    config.cx_n0_lcfs_over_ne * ne_edge,
+                )
+                n0 = physics.profile_volume_average(n0_profile, rho)
+            else:
+                n0 = config.cx_n0_over_ne * ne[0]
+            te_mean = physics.profile_volume_average(te, rho)
+            cx = []
+            for beam in beams:
+                loss = physics.cx_loss_fractions(n0, ne[0], te_mean, beam.Eb_keV, beam.species)
+                loss.update(n0_m3=n0, escape_probability=physics.cx_escape_probability(
+                    beam.Eb_keV, beam.species, ne[0], config.geometry.minor_radius,
+                    stopping_model="riviere", Te_keV=te_mean, Zeff=config.Zeff))
+                cx.append(loss)
+        aux_e, aux_i = self._aux_powers_w()
+        return solve_operating_point(
+            ne[0], beams, self.plasma.tauE_e, config, self.plasma.tauE_i,
+            beam_source=source, aux_e_source_w=aux_e, aux_i_source_w=aux_i,
+            cx_loss_fraction_override=cx, prescribed_profiles=profiles,
+        )
 
     def _solve_point(self, ne_m3, beams, tau_e, tau_i, config):
         source = _BeamSource(self, config, beams, ne_m3)
