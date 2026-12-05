@@ -196,6 +196,7 @@ class MillerEquilibrium:
         s = np.clip(y / safe_rho, -1.0, 1.0)
         shift = self.boundary._alpha * s
         c = np.clip((x / safe_rho + s * np.sin(shift)) / np.cos(shift), -1.0, 1.0)
+        c = np.where(rho == 0.0, 1.0, c)  # Pick a regular poloidal angle at the degenerate axis.
         r_theta, z_theta, det = self._surface_derivatives(c, s)
         radius = np.where(np.isfinite(rho), r, np.nan)
         grad_scale = -2.0 * self._flux_scale * rho / (det * radius)

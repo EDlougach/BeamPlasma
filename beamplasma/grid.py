@@ -123,6 +123,9 @@ class GridEquilibrium:
         r0, r1, z0, z1 = boundary.bounds
         if not (r[0] <= r0 <= r1 <= r[-1] and z[0] <= z0 <= z1 <= z[-1]):
             raise ValueError("LCFS lies outside the equilibrium grid")
+        self.r_m, self.z_m = r, z
+        self.r_m.setflags(write=False)
+        self.z_m.setflags(write=False)
         self._spline = RectBivariateSpline(z, r, psi)
         self._normalized = (psi - self.psi_axis) / self._delta_psi
         self._contours = contourpy.contour_generator(x=r, y=z, z=self._normalized)

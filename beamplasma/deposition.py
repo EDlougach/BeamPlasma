@@ -149,12 +149,13 @@ class FluxTrace:
             offset = index.stop
         return result
 
-    def deposit(self, tracks, power_w, energy_j, attenuation, *, prompt_loss=None):
+    def deposit(self, tracks, power_w, energy_j, attenuation, *, prompt_loss=None, attenuation_rz=None):
         """Apply local attenuation [1/m] and optional per-birth prompt loss."""
         if not np.isfinite(power_w) or power_w < 0.0 or not np.isfinite(energy_j) or energy_j <= 0.0:
             raise ValueError("Neutral beam requires nonnegative power and positive energy")
         bins = len(self.edges) - 1
         absorbed = np.zeros(bins)
+        raw = np.zeros(bins)
         pitch_weight = np.zeros(bins)
         pitch_power = np.zeros(bins)
         transmitted = intercepted = lost_power = 0.0
@@ -162,19 +163,24 @@ class FluxTrace:
             launched = power_w * track.weight
             plasma = np.isfinite(track.rho)
             rho = track.rho[plasma]
-            coefficient = np.broadcast_to(np.asarray(attenuation(rho), dtype=float), rho.shape)
+            if attenuation_rz is None:
+                rate = attenuation(rho)
+            else:
+                rate = attenuation_rz(*track.ray.position(track.distance[plasma]))
+            coefficient = np.broadcast_to(np.asarray(rate, dtype=float), rho.shape)
             dtau = coefficient * track.ds[plasma]
             if not np.all(np.isfinite(dtau) & (dtau >= 0.0)):
                 raise ValueError("Neutral attenuation must be finite and nonnegative")
             tau = np.r_[0.0, np.cumsum(dtau)]
             births = launched * np.exp(-tau[:-1]) * -np.expm1(-dtau)
+            shell = np.minimum(np.searchsorted(self.edges, rho, side="right") - 1, bins - 1)
+            raw += np.bincount(shell, weights=births, minlength=bins)
             xi = track.pitch[plasma]
             if prompt_loss is not None and births.size:
                 r, z = track.ray.position(track.distance[plasma])
                 probability = np.clip(prompt_loss(rho, r, z, xi), 0.0, 1.0)
                 lost_power += float(np.dot(births, probability))
                 births = births * (1.0 - probability)
-            shell = np.minimum(np.searchsorted(self.edges, rho, side="right") - 1, bins - 1)
             absorbed += np.bincount(shell, weights=births, minlength=bins)
             known = np.isfinite(xi)
             pitch_weight += np.bincount(shell[known], weights=births[known], minlength=bins)
@@ -187,7 +193,7 @@ class FluxTrace:
         averaged_pitch = np.divide(pitch_power, pitch_weight, out=np.full(bins, np.nan),
                                    where=pitch_weight > 0.0)
         return ComponentDeposition(power_w, float(transmitted), float(intercepted), absorbed,
-                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power)
+                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power, raw)
 
 
 @dataclass(frozen=True)
@@ -211,6 +217,7 @@ class ComponentDeposition:
     birth_rate_m3_s: np.ndarray
     pitch: np.ndarray
     prompt_lost_w: float = 0.0
+    raw_absorbed_w: np.ndarray | None = None
 
     @property
     def captured_w(self):

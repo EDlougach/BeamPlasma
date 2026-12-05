@@ -58,7 +58,7 @@ class _CurrentSurfaces:
 
 
 class _BeamSource:
-    def __init__(self, model, config, beams, density, density_profile=None):
+    def __init__(self, model, config, beams, density, density_profile=None, background=None):
         self.edges = model.trace.edges
         self.centres = (model.volume_radius(self.edges[:-1]) + model.volume_radius(self.edges[1:])) * 0.5
         self.shell_volume = model.trace.shell_volume_m3
@@ -75,11 +75,12 @@ class _BeamSource:
                 )
             attenuation = (model.attenuation(beam, density) if density_profile is None else
                            model.attenuation(beam, density, density_profile))
+            local = None if background is None else self._local_attenuation(model, beam, background)
             loss = self._prompt_loss(model, config, beam)
             deposited = model.trace.deposit(
                 tracks.get(beam.group, ()) if beam.P_NB_W > 0.0 else (),
                 beam.P_NB_W, beam.Eb_keV * 1e3 * physics.E_CHARGE, attenuation,
-                prompt_loss=loss,
+                prompt_loss=loss, attenuation_rz=local,
             )
             self.components.append((beam, deposited))
             cutoff = 1.0
@@ -100,6 +101,23 @@ class _BeamSource:
             else:
                 width = physics.passing_orbit_width(e, b, ip, r0, a, k, beam.species)
             self.widths.append(max(0.5 * width / a, 0.03))
+
+    @staticmethod
+    def _local_attenuation(model, beam, background):
+        stopping = "riviere" if beam.shine_through_model == "manual" else beam.shine_through_model
+        energy = beam.Eb_keV / physics.beam_mass_number(beam.species)
+        zeff = model.plasma.effective_charge
+
+        def evaluate(r, z):
+            ne, te, _ = background.sample(r, z)
+            if stopping == "riviere":
+                return ne * physics.stopping_cross_section_m2(energy, stopping)
+            sigma = np.fromiter((physics.stopping_cross_section_m2(
+                energy, stopping, density * 1e-6, temp, zeff, species=beam.species)
+                for density, temp in zip(ne, te)), dtype=float, count=len(ne))
+            return ne * sigma
+
+        return evaluate
 
     @staticmethod
     def _prompt_loss(model, config, beam):
@@ -267,7 +285,7 @@ class EquilibriumModel(HotJassModel):
         _, _, rays = self.rays(spec)
         return np.asarray([bool(self.trace.intervals(ray, self.post_radius)[0]) for ray in rays])
 
-    def prescribed_profile_point(self, rho, ne_m3, te_keV, ti_keV):
+    def prescribed_profile_point(self, rho, ne_m3, te_keV, ti_keV, *, background=None, capture=None):
         """Evaluate a fixed thermal background on the normalized volume radius."""
         profiles = tuple(np.asarray(values, dtype=float) for values in (rho, ne_m3, te_keV, ti_keV))
         rho, ne, te, ti = profiles
@@ -281,7 +299,9 @@ class EquilibriumModel(HotJassModel):
                          density_peaking=0.0, temperature_peaking=0.0, temperature_peaking_i=0.0,
                          enable_alpha_heating=False)
         beams = self._beam_specs()
-        source = _BeamSource(self, config, beams, ne[0], lambda r: np.interp(r, rho, ne))
+        source = _BeamSource(self, config, beams, ne[0], lambda r: np.interp(r, rho, ne), background)
+        if capture is not None:
+            capture["source"] = source
         cx = None
         if config.cx_model != "manual_fraction":
             if config.cx_model == "penetration":
@@ -309,8 +329,32 @@ class EquilibriumModel(HotJassModel):
             cx_loss_fraction_override=cx, prescribed_profiles=profiles,
         )
 
-    def _solve_point(self, ne_m3, beams, tau_e, tau_i, config):
+    def profile_step(self, *, profiles=None, background=None):
+        """Run one operating point and retain its native feedback data."""
+        from .feedback import profile_feedback
+
+        capture = {}
+        projection = None
+        if background is not None:
+            if profiles is not None:
+                raise ValueError("Use either radial profiles or an R-Z thermal background")
+            profiles, projection = background.project(self)
+        if profiles is None:
+            p = self.plasma
+            op = self._solve_point(p.central_density, self._beam_specs(), max(p.tauE_e, 1e-6),
+                                   max(p.tauE_i, 1e-6), self._tokamak_config(), capture=capture)
+        else:
+            op = self.prescribed_profile_point(*profiles, background=background, capture=capture)
+        current_data = {}
+        current = current_drive(self._tokamak_config(), self._beam_specs(), op, self.current_surfaces,
+                                capture=current_data, tabulated=background is not None)
+        feedback = profile_feedback(self, op, current, capture["source"], current_data, projection)
+        return op, current, feedback
+
+    def _solve_point(self, ne_m3, beams, tau_e, tau_i, config, *, capture=None):
         source = _BeamSource(self, config, beams, ne_m3)
+        if capture is not None:
+            capture["source"] = source
         aux_e, aux_i = self._aux_powers_w()
 
         def run(cx):

@@ -17,7 +17,7 @@ def _integrate(values, rho, surfaces):
     return float(np.dot(0.5 * (values[1:] + values[:-1]), np.diff(area)))
 
 
-def current_drive(config, beams, op, surfaces) -> CurrentDrive | None:
+def current_drive(config, beams, op, surfaces, *, capture=None, tabulated=False) -> CurrentDrive | None:
     """Evaluate the reduced Cordey and Sauter formulas on the selected surfaces."""
     if not getattr(op, "feasible", False):
         return None
@@ -107,6 +107,10 @@ def current_drive(config, beams, op, surfaces) -> CurrentDrive | None:
         b = np.maximum(1.0 - r ** 2, 1e-12)
         return b ** (2.0 * pk), -4.0 * pk * r * b ** (2.0 * pk - 1.0)
 
+    def tabulated_profile(r, values):
+        interval = np.clip(np.searchsorted(rho, r, side="right") - 1, 0, len(rho) - 2)
+        return np.interp(r, rho, values), np.diff(values)[interval] / np.diff(rho)[interval]
+
     def bootstrap(r):
         sn, dsn = shape(r, p_n)
         ste, dste = shape(r, p_te)
@@ -114,6 +118,11 @@ def current_drive(config, beams, op, surfaces) -> CurrentDrive | None:
         ne_r, dne = ne0_ * sn, ne0_ * dsn
         te_r, dte = np.maximum(te0_ * ste, 0.01), te0_ * dste
         ti_r, dti = np.maximum(ti0_ * sti, 0.01), ti0_ * dsti
+        if tabulated:
+            ne_r, dne = tabulated_profile(r, np.asarray(op.ne_profile_m3))
+            te_r, dte = tabulated_profile(r, np.asarray(op.Te_profile_keV))
+            ti_r, dti = tabulated_profile(r, np.asarray(op.Ti_profile_keV))
+            te_r, ti_r = np.maximum(te_r, 0.01), np.maximum(ti_r, 0.01)
         nb_r, dnb = np.interp(r, rho, nb_c), np.interp(r, rho, dnb_c)
         n_main = np.maximum(nsum_per_ne * ne_r - nb_r, 1.0e10)     # thermal D + T
         ni = n_main + nc_per_ne * ne_r                             # all thermal ions
@@ -145,6 +154,10 @@ def current_drive(config, beams, op, surfaces) -> CurrentDrive | None:
     if flat:                    # no gradients: exactly zero, not round-off
         I_bs, jbs = 0.0, np.zeros_like(jbs)
     q[0] = q0
+    if capture is not None:
+        capture.update(rho_nb=rho, area_nb_m2=surfaces.enclosed_poloidal_area(rho),
+                       rho_bs=r_f, area_bs_m2=surfaces.enclosed_poloidal_area(r_f),
+                       j_bs_A_m2=np.zeros_like(jbs_f) if flat else jbs_f)
 
     return CurrentDrive(
         rho=rho.tolist(),
