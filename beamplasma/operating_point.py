@@ -58,7 +58,7 @@ class _CurrentSurfaces:
 
 
 class _BeamSource:
-    def __init__(self, model, config, beams, density, density_profile=None, background=None, retain_births=False):
+    def __init__(self, model, config, beams, density, density_profile=None, background=None, retain_births=False, fixed_step=False):
         self.edges = model.trace.edges
         self.centres = (model.volume_radius(self.edges[:-1]) + model.volume_radius(self.edges[1:])) * 0.5
         self.shell_volume = model.trace.shell_volume_m3
@@ -71,7 +71,7 @@ class _BeamSource:
                 _, weights, rays = model.rays(beam)
                 tracks[beam.group] = model.trace.sample(
                     zip(rays, weights), model.post_radius,
-                    current_relative_sign=config.ip_sign * config.bt_sign,
+                    current_relative_sign=config.ip_sign * config.bt_sign, fixed_step=fixed_step,
                 )
             attenuation = (model.attenuation(beam, density) if density_profile is None else
                            model.attenuation(beam, density, density_profile))

@@ -107,7 +107,7 @@ class FluxTrace:
         plasma = boundary.contains(*ray.position((cuts[1:] + cuts[:-1]) * 0.5))
         return list(zip(cuts[:-1][plasma], cuts[1:][plasma])), post
 
-    def sample(self, rays, centrepost_radius=0.0, *, current_relative_sign=1):
+    def sample(self, rays, centrepost_radius=0.0, *, current_relative_sign=1, fixed_step=False):
         """Trace weighted rays once for reuse across energy components."""
         tracks = []
         weight_sum = 0.0
@@ -118,8 +118,11 @@ class FluxTrace:
             if weight == 0.0:
                 continue
             intervals, post = self.intervals(ray, centrepost_radius)
-            grids = [np.linspace(start, end, max(1, int(np.ceil((end - start) / self._step))) + 1)
-                     for start, end in intervals]
+            if fixed_step:
+                grids = [np.r_[np.arange(start, end, self._step), end] for start, end in intervals]
+            else:
+                grids = [np.linspace(start, end, max(1, int(np.ceil((end - start) / self._step))) + 1)
+                         for start, end in intervals]
             ds = np.concatenate([np.diff(grid) for grid in grids]) if grids else np.empty(0)
             distance = (np.concatenate([(grid[1:] + grid[:-1]) * 0.5 for grid in grids])
                         if grids else np.empty(0))
@@ -157,6 +160,7 @@ class FluxTrace:
         absorbed = np.zeros(bins)
         raw = np.zeros(bins)
         markers = []
+        retained = []
         pitch_weight = np.zeros(bins)
         pitch_power = np.zeros(bins)
         transmitted = intercepted = lost_power = 0.0
@@ -177,8 +181,8 @@ class FluxTrace:
             shell = np.minimum(np.searchsorted(self.edges, rho, side="right") - 1, bins - 1)
             raw += np.bincount(shell, weights=births, minlength=bins)
             xi = track.pitch[plasma]
-            if retain_births and np.any(births > 0):
-                active = births > 0
+            active = births > 0 if retain_births else None
+            if retain_births and np.any(active):
                 distance = track.distance[plasma][active]
                 r, z = track.ray.position(distance)
                 direction = np.asarray(track.ray.direction(distance, r)).T
@@ -190,6 +194,8 @@ class FluxTrace:
                 probability = np.clip(prompt_loss(rho, r, z, xi), 0.0, 1.0)
                 lost_power += float(np.dot(births, probability))
                 births = births * (1.0 - probability)
+            if retain_births and np.any(active):
+                retained.append(births[active] / energy_j)
             absorbed += np.bincount(shell, weights=births, minlength=bins)
             known = np.isfinite(xi)
             pitch_weight += np.bincount(shell[known], weights=births[known], minlength=bins)
@@ -203,7 +209,8 @@ class FluxTrace:
                                    where=pitch_weight > 0.0)
         return ComponentDeposition(power_w, float(transmitted), float(intercepted), absorbed,
                                    absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power, raw,
-                                   np.concatenate(markers) if markers else None)
+                                   np.concatenate(markers) if markers else None,
+                                   np.concatenate(retained) if retained else None)
 
 
 @dataclass(frozen=True)
@@ -229,6 +236,7 @@ class ComponentDeposition:
     prompt_lost_w: float = 0.0
     raw_absorbed_w: np.ndarray | None = None
     birth_markers: np.ndarray | None = None
+    retained_birth_rates: np.ndarray | None = None
 
     @property
     def captured_w(self):

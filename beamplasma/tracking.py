@@ -1,0 +1,231 @@
+"""Deterministic fixed-surface beam-ion transport on a solved equilibrium."""
+
+import numpy as np
+from hotjass import physics
+from hotjass.core import HotJassModel
+
+from .operating_point import EquilibriumModel, _BeamSource
+
+KEV_J = 1000 * physics.E_CHARGE
+
+
+def _index(edges, values):
+    return np.clip(np.searchsorted(edges, values, side="right") - 1, 0, len(edges) - 2)
+
+
+def _path(equilibrium, r_birth, z_birth, direction, nodes=256):
+    """Return one closed transit or bounce in poloidal projection."""
+    field0 = np.asarray(equilibrium.field(r_birth, z_birth))
+    b0 = np.linalg.norm(field0)
+    pitch0 = np.clip(direction @ field0 / b0, -1, 1)
+    sense = 1 if pitch0 >= 0 else -1
+    rho = float(equilibrium.rho(r_birth, z_birth))
+    if rho <= 1e-8:
+        return np.array([[r_birth, z_birth, pitch0, field0[1] / b0, 1.0]]), "axis"
+    r, z = equilibrium.surface(rho, nodes + 1)
+    contour = np.unique(np.column_stack((r[:-1], z[:-1])), axis=0, return_index=True)[1]
+    points = np.column_stack((r[:-1], z[:-1]))[np.sort(contour)]
+    lengths = np.r_[0, np.cumsum(np.linalg.norm(np.diff(np.vstack((points, points[0])), axis=0), axis=1))]
+    closed = np.vstack((points, points[0]))
+    arc = np.linspace(0, lengths[-1], nodes, endpoint=False)
+    points = np.column_stack([np.interp(arc, lengths, axis) for axis in closed.T])
+    start = np.argmin(np.sum((points - [r_birth, z_birth]) ** 2, axis=1))
+    points = np.roll(points, -start, axis=0)
+    points[0] = r_birth, z_birth
+    fields = np.asarray(equilibrium.field_at_rho(*points.T, np.full(nodes, rho))).T
+    fields[0] = field0
+    b = np.linalg.norm(fields, axis=1)
+    bp = np.linalg.norm(fields[:, [0, 2]], axis=1)
+    if np.any(~np.isfinite(b) | (bp <= 0)):
+        raise ValueError("Field-line tracking requires finite B and nonzero poloidal field")
+    along = np.dot(points[1] - points[-1], field0[[0, 2]])
+    handedness = sense if along >= 0 else -sense
+    g = 1 - (1 - pitch0**2) * b / b0
+    g[0] = pitch0**2
+
+    def arm(step, sign):
+        rows = []
+        for n in range(nodes):
+            i, j = (n * step) % nodes, ((n + 1) * step) % nodes
+            end = 1.0 if g[j] >= 0 else g[i] / (g[i] - g[j])
+            if end > 0:
+                midpoint = end / 2
+                position = points[i] + midpoint * (points[j] - points[i])
+                b_mid = b[i] + midpoint * (b[j] - b[i])
+                bp_mid = bp[i] + midpoint * (bp[j] - bp[i])
+                fraction = max(g[i] + midpoint * (g[j] - g[i]), 0)
+                denominator = np.sqrt(max(g[i], 0)) + np.sqrt(max(g[j], 0))
+                distance = np.linalg.norm(points[j] - points[i]) * end
+                # Integrate 1/sqrt(g) on the linearly interpolated segment.
+                if denominator > 0 and distance > 0:
+                    metric = 2 * distance * b_mid / (bp_mid * denominator)
+                    bphi = fields[i, 1] + midpoint * (fields[j, 1] - fields[i, 1])
+                    rows.append([*position, sign * np.sqrt(fraction), bphi / b_mid, metric])
+            if g[j] < 0:
+                return np.asarray(rows).reshape(-1, 5), False
+        return np.asarray(rows).reshape(-1, 5), True
+
+    forward, passing = arm(handedness, sense)
+    if passing and len(forward):
+        return forward, "passing"
+    backward, _ = arm(-handedness, -sense)
+
+    def reflected(path):
+        result = path[::-1].copy()
+        result[:, 2] *= -1
+        return result
+
+    path = np.concatenate((forward, reflected(forward), backward, reflected(backward)))
+    if not len(path):
+        raise ValueError("Mirror interval is unresolved on the field-line grid")
+    return path, "trapped"
+
+
+def phase_measure(edges, phase, distance):
+    """Allocate poloidal transit distance to cells, skipping complete cycles."""
+    length = edges[-1]
+    cycles, tail = divmod(distance, length)
+    result = cycles * np.diff(edges)
+    end = phase + tail
+    for low, high in ((phase, min(end, length)), (0, max(0, end - length))):
+        result += np.maximum(0, np.minimum(edges[1:], high) - np.maximum(edges[:-1], low))
+    return result, end % length
+
+
+def drag_bins(energy, cutoff, ne, te, species, bins=48):
+    """Integrate the reduced Coulomb law exactly in E**(3/2) for each bin."""
+    if energy <= cutoff:
+        return np.empty((0, 4))
+    ec = max(physics.critical_energy_keV(te, species), 1e-6)
+    tau = physics.slowing_down_time(ne, te, species)
+    edges = np.geomspace(energy, max(cutoff, 1e-6), bins + 1)
+    top, bottom = edges[:-1], edges[1:]
+    mid = (top + bottom) / 2
+    dt = tau / 3 * np.log1p(((top / ec)**1.5 - (bottom / ec)**1.5) / (1 + (bottom / ec)**1.5))
+    ion = 1 / (1 + (mid / ec)**1.5)
+    return np.column_stack((mid, dt, (top - bottom) * (1 - ion), (top - bottom) * ion))
+
+
+def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish):
+    """Track one beamline, including every energy component, on a frozen case."""
+    model = EquilibriumModel(HotJassModel(plasma, [beam]), provider)
+    op_rho, ne, te, ti, fuel = (np.asarray(x) for x in background)
+    density = float(ne[0])
+    config = model._tokamak_config()
+    source = _BeamSource(model, config, model._beam_specs(), density,
+                         lambda r: np.interp(r, op_rho, ne), retain_births=True, fixed_step=True)
+    boundary = model.equilibrium.boundary
+    r0, r1, z0, z1 = boundary.bounds
+    r_edges, z_edges = np.linspace(r0, r1, 49), np.linspace(z0, z1, 49)
+    volume = np.pi * np.outer(np.diff(z_edges), np.diff(r_edges**2))
+    radial_edges = np.linspace(0, 1, 41)
+    shell_volume = model.plasma_volume() * np.diff(radial_edges**2)
+    energy_edges = np.linspace(0, beam.beam_energy_keV, 57)
+    pitch_edges = np.linspace(-1, 1, 49)
+    edge_r, edge_z = boundary.contour()
+    grid = dict(r_edges=r_edges, z_edges=z_edges, volume=volume, radial_edges=radial_edges,
+                shell_volume=shell_volume, energy_edges=energy_edges, pitch_edges=pitch_edges,
+                lcfs=(edge_r, edge_z), axis=model.equilibrium.axis)
+    fields = {key: np.zeros_like(volume) for key in
+              ("raw_birth", "retained_birth", "density", "p_parallel", "p_perp", "electron_heat",
+               "ion_heat", "thermalization", "j_phi", "fusion", "torque")}
+    radial = np.zeros((2, len(shell_volume)))
+    radial_heat = np.zeros_like(radial)
+    phase_space = np.zeros((len(energy_edges) - 1, len(pitch_edges) - 1))
+    markers, component, rates = [], [], []
+    for index, (spec, trace) in enumerate(source.components):
+        fraction = source.fractions(index)[0] if capture_fractions is None else capture_fractions[index]
+        if trace.birth_markers is None:
+            if spec.P_NB_W * fraction > 0:
+                raise ValueError(f"Energy component {index + 1} has solved capture but no fixed-step births")
+            continue
+        scale = spec.P_NB_W * fraction / trace.captured_w
+        markers.extend(trace.birth_markers[:, :5])
+        component.extend([index] * len(trace.birth_markers))
+        rates.extend(zip(trace.birth_markers[:, -1] * scale, trace.retained_birth_rates * scale))
+    markers = np.asarray(markers).reshape(-1, 5)
+    rates = np.asarray(rates).reshape(-1, 2)
+    outcomes = np.full(len(markers), "pending", dtype="U9")
+    specs = model._beam_specs()
+    ledger = dict(retained_W=0.0, electron_W=0.0, ion_W=0.0, thermalization_W=0.0,
+                  unresolved_W=0.0, dt_reactions_s=0.0, dd_reactions_s=0.0)
+    for n, (marker, weights) in enumerate(zip(markers, rates)):
+        r, z = marker[:2]
+        rho = float(model.volume_radius(model.equilibrium.rho(r, z)))
+        row, col = _index(z_edges, z), _index(r_edges, r)
+        for channel, weight in zip(("raw_birth", "retained_birth"), weights):
+            fields[channel][row, col] += weight
+        radial[:, _index(radial_edges, rho)] += weights
+
+    def snapshot():
+        return dict(**grid, markers=markers[:, :2], component=np.asarray(component, dtype=int),
+                    component_energy_keV=[spec.Eb_keV for spec in specs], outcomes=outcomes.copy(),
+                    retained_rate_s=rates[:, 1],
+                    fields={key: value / volume for key, value in fields.items()},
+                    radial=radial / shell_volume, radial_heat=radial_heat / shell_volume,
+                    phase_space=phase_space.copy(), ledger=dict(ledger))
+
+    ledger["retained_W"] = float(sum(weight * specs[i].Eb_keV * KEV_J
+                                     for i, weight in zip(component, rates[:, 1])))
+    publish(snapshot())
+    for n, (marker, index, weights) in enumerate(zip(markers, component, rates)):
+        if not checkpoint():
+            break
+        r, z, *direction = marker
+        weight = weights[1]
+        spec = specs[index]
+        if weight <= 0:
+            outcomes[n] = "rejected"
+            continue
+        outcomes[n] = "tracking"
+        if n % 8 == 0:
+            publish(snapshot())
+        try:
+            path, kind = _path(model.equilibrium, r, z, np.asarray(direction))
+        except ValueError:
+            outcomes[n] = "unresolved"
+            ledger["unresolved_W"] += weight * spec.Eb_keV * KEV_J
+            continue
+        radius = float(model.volume_radius(model.equilibrium.rho(r, z)))
+        local_ne, local_te, local_ti, local_fuel = (np.interp(radius, op_rho, x) for x in (ne, te, ti, fuel))
+        cutoff = min(spec.Eb_keV, max(float(local_ti), 1e-6))
+        radial_bin = _index(radial_edges, radius)
+        rows, cols = _index(z_edges, path[:, 1]), _index(r_edges, path[:, 0])
+        cells = rows * volume.shape[1] + cols
+        pitch, bphi, metric = path[:, 2:].T
+        edges = np.r_[0.0, np.cumsum(metric)]
+        phase = 0.0
+        target_dt = local_fuel * (plasma.tritium_fraction if spec.species == "D" else plasma.deuterium_fraction)
+        for energy, dt, de, di in drag_bins(spec.Eb_keV, cutoff, local_ne, local_te, spec.species):
+            speed = physics.beam_velocity(energy, spec.species)
+            distance, phase = phase_measure(edges, phase, speed * dt)
+            share = distance / (speed * dt)
+            residence = weight * dt * share
+            dt_rate = dd_rate = 0.0
+            if spec.species in ("D", "T") and target_dt > 0:
+                dt_rate = target_dt * physics.bosch_hale_dt_cross_section(
+                    energy, cm_energy=plasma.cm_energy_correction) * speed
+            if spec.species == "D":
+                dd_rate = local_fuel * plasma.deuterium_fraction * physics.bosch_hale_dd_cross_section(
+                    energy, cm_energy=plasma.cm_energy_correction) * speed
+            for key, values in (
+                ("density", residence), ("p_parallel", residence * 2 * energy * KEV_J * pitch**2),
+                ("p_perp", residence * energy * KEV_J * (1 - pitch**2)),
+                ("electron_heat", weight * de * KEV_J * share), ("ion_heat", weight * di * KEV_J * share),
+                ("j_phi", residence * physics.E_CHARGE * speed * pitch * bphi),
+                ("fusion", residence * (dt_rate + dd_rate)),
+                ("torque", weight * (de + di) * KEV_J / speed * share * path[:, 0] * pitch * bphi),
+            ):
+                fields[key] += np.bincount(cells, weights=values, minlength=volume.size).reshape(volume.shape)
+            radial_heat[:, radial_bin] += weight * KEV_J * np.array([de, di])
+            ledger["electron_W"] += weight * de * KEV_J
+            ledger["ion_W"] += weight * di * KEV_J
+            ledger["dt_reactions_s"] += float(dt_rate * residence.sum())
+            ledger["dd_reactions_s"] += float(dd_rate * residence.sum())
+            np.add.at(phase_space, (_index(energy_edges, energy), _index(pitch_edges, pitch)), residence)
+        terminal = _index(edges, phase)
+        thermal = weight * cutoff * KEV_J
+        fields["thermalization"][rows[terminal], cols[terminal]] += thermal
+        ledger["thermalization_W"] += thermal
+        outcomes[n] = kind
+    return snapshot()
