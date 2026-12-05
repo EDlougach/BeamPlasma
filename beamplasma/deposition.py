@@ -149,13 +149,14 @@ class FluxTrace:
             offset = index.stop
         return result
 
-    def deposit(self, tracks, power_w, energy_j, attenuation, *, prompt_loss=None, attenuation_rz=None):
+    def deposit(self, tracks, power_w, energy_j, attenuation, *, prompt_loss=None, attenuation_rz=None, retain_births=False):
         """Apply local attenuation [1/m] and optional per-birth prompt loss."""
         if not np.isfinite(power_w) or power_w < 0.0 or not np.isfinite(energy_j) or energy_j <= 0.0:
             raise ValueError("Neutral beam requires nonnegative power and positive energy")
         bins = len(self.edges) - 1
         absorbed = np.zeros(bins)
         raw = np.zeros(bins)
+        markers = []
         pitch_weight = np.zeros(bins)
         pitch_power = np.zeros(bins)
         transmitted = intercepted = lost_power = 0.0
@@ -176,6 +177,14 @@ class FluxTrace:
             shell = np.minimum(np.searchsorted(self.edges, rho, side="right") - 1, bins - 1)
             raw += np.bincount(shell, weights=births, minlength=bins)
             xi = track.pitch[plasma]
+            if retain_births and np.any(births > 0):
+                active = births > 0
+                distance = track.distance[plasma][active]
+                r, z = track.ray.position(distance)
+                direction = np.asarray(track.ray.direction(distance, r)).T
+                # Choose a common toroidal origin by axisymmetry and keep the
+                # actual cylindrical beam direction, including vertical tilt.
+                markers.append(np.column_stack((r, z, direction, births[active] / energy_j)))
             if prompt_loss is not None and births.size:
                 r, z = track.ray.position(track.distance[plasma])
                 probability = np.clip(prompt_loss(rho, r, z, xi), 0.0, 1.0)
@@ -193,7 +202,8 @@ class FluxTrace:
         averaged_pitch = np.divide(pitch_power, pitch_weight, out=np.full(bins, np.nan),
                                    where=pitch_weight > 0.0)
         return ComponentDeposition(power_w, float(transmitted), float(intercepted), absorbed,
-                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power, raw)
+                                   absorbed / energy_j / self.shell_volume_m3, averaged_pitch, lost_power, raw,
+                                   np.concatenate(markers) if markers else None)
 
 
 @dataclass(frozen=True)
@@ -218,6 +228,7 @@ class ComponentDeposition:
     pitch: np.ndarray
     prompt_lost_w: float = 0.0
     raw_absorbed_w: np.ndarray | None = None
+    birth_markers: np.ndarray | None = None
 
     @property
     def captured_w(self):

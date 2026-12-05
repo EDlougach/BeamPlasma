@@ -58,7 +58,7 @@ class _CurrentSurfaces:
 
 
 class _BeamSource:
-    def __init__(self, model, config, beams, density, density_profile=None, background=None):
+    def __init__(self, model, config, beams, density, density_profile=None, background=None, retain_births=False):
         self.edges = model.trace.edges
         self.centres = (model.volume_radius(self.edges[:-1]) + model.volume_radius(self.edges[1:])) * 0.5
         self.shell_volume = model.trace.shell_volume_m3
@@ -80,7 +80,7 @@ class _BeamSource:
             deposited = model.trace.deposit(
                 tracks.get(beam.group, ()) if beam.P_NB_W > 0.0 else (),
                 beam.P_NB_W, beam.Eb_keV * 1e3 * physics.E_CHARGE, attenuation,
-                prompt_loss=loss, attenuation_rz=local,
+                prompt_loss=loss, attenuation_rz=local, retain_births=retain_births,
             )
             self.components.append((beam, deposited))
             cutoff = 1.0
@@ -285,7 +285,7 @@ class EquilibriumModel(HotJassModel):
         _, _, rays = self.rays(spec)
         return np.asarray([bool(self.trace.intervals(ray, self.post_radius)[0]) for ray in rays])
 
-    def prescribed_profile_point(self, rho, ne_m3, te_keV, ti_keV, *, background=None, capture=None):
+    def prescribed_profile_point(self, rho, ne_m3, te_keV, ti_keV, *, background=None, capture=None, retain_births=False):
         """Evaluate a fixed thermal background on the normalized volume radius."""
         profiles = tuple(np.asarray(values, dtype=float) for values in (rho, ne_m3, te_keV, ti_keV))
         rho, ne, te, ti = profiles
@@ -299,7 +299,7 @@ class EquilibriumModel(HotJassModel):
                          density_peaking=0.0, temperature_peaking=0.0, temperature_peaking_i=0.0,
                          enable_alpha_heating=False)
         beams = self._beam_specs()
-        source = _BeamSource(self, config, beams, ne[0], lambda r: np.interp(r, rho, ne), background)
+        source = _BeamSource(self, config, beams, ne[0], lambda r: np.interp(r, rho, ne), background, retain_births)
         if capture is not None:
             capture["source"] = source
         cx = None
@@ -329,7 +329,7 @@ class EquilibriumModel(HotJassModel):
             cx_loss_fraction_override=cx, prescribed_profiles=profiles,
         )
 
-    def profile_step(self, *, profiles=None, background=None):
+    def profile_step(self, *, profiles=None, background=None, orbit_markers=None):
         """Run one operating point and retain its native feedback data."""
         from .feedback import profile_feedback
 
@@ -342,17 +342,23 @@ class EquilibriumModel(HotJassModel):
         if profiles is None:
             p = self.plasma
             op = self._solve_point(p.central_density, self._beam_specs(), max(p.tauE_e, 1e-6),
-                                   max(p.tauE_i, 1e-6), self._tokamak_config(), capture=capture)
+                                   max(p.tauE_i, 1e-6), self._tokamak_config(), capture=capture,
+                                   retain_births=orbit_markers is not None)
         else:
-            op = self.prescribed_profile_point(*profiles, background=background, capture=capture)
+            op = self.prescribed_profile_point(*profiles, background=background, capture=capture,
+                                               retain_births=orbit_markers is not None)
         current_data = {}
         current = current_drive(self._tokamak_config(), self._beam_specs(), op, self.current_surfaces,
                                 capture=current_data, tabulated=background is not None)
         feedback = profile_feedback(self, op, current, capture["source"], current_data, projection)
+        if orbit_markers is not None:
+            from .kinetic import birth_handoff
+
+            feedback["kinetic_handoff"] = birth_handoff(self, op, capture["source"], orbit_markers)
         return op, current, feedback
 
-    def _solve_point(self, ne_m3, beams, tau_e, tau_i, config, *, capture=None):
-        source = _BeamSource(self, config, beams, ne_m3)
+    def _solve_point(self, ne_m3, beams, tau_e, tau_i, config, *, capture=None, retain_births=False):
+        source = _BeamSource(self, config, beams, ne_m3, retain_births=retain_births)
         if capture is not None:
             capture["source"] = source
         aux_e, aux_i = self._aux_powers_w()
