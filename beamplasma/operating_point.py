@@ -157,18 +157,29 @@ class _BeamSource:
 
 
 class EquilibriumModel(HotJassModel):
-    """Run a stationary point using an analytical or calculated BeamPlasma equilibrium.
+    """Run a stationary point with a built-in or externally resolved equilibrium.
 
     Input parameters and reduced loss models use the hotjass 0.9.0 contract.
     Radial outputs use the square root of the enclosed volume fraction.
     """
 
-    def __init__(self, model, provider):
-        super().__init__(model.plasma, model.beams)
+    def __init__(self, model, provider, *, equilibrium=None):
+        plasma = model.plasma
+        if equilibrium is not None:
+            current = equilibrium.plasma_current_A
+            field = float(equilibrium.f_at_normalized_flux(0.0)) / plasma.major_radius
+            if not np.isfinite([current, field]).all() or current == 0 or field == 0:
+                raise ValueError("Resolved equilibrium must report nonzero finite current and reference field")
+            plasma = replace(plasma, plasma_current=abs(current), ip_sign=float(np.sign(current)),
+                             toroidal_field=abs(field), bt_sign=float(np.sign(field)))
+        super().__init__(plasma, model.beams)
         p = self.plasma
-        boundary = MillerBoundary(p.major_radius, p.minor_radius, p.elongation, p.triangularity)
+        boundary = (equilibrium.boundary if equilibrium is not None else
+                    MillerBoundary(p.major_radius, p.minor_radius, p.elongation, p.triangularity))
         current, field = p.plasma_current * p.ip_sign, p.toroidal_field * p.bt_sign
-        if provider == "analytical_miller":
+        if equilibrium is not None:
+            self.equilibrium = equilibrium
+        elif provider == "analytical_miller":
             self.equilibrium = MillerEquilibrium(boundary, current, field)
         elif provider == "calculated_2d":
             self.equilibrium = CalculatedEquilibrium.from_boundary(boundary, current, field)

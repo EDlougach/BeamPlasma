@@ -160,8 +160,12 @@ class GridEquilibrium:
     def field(self, r, z):
         return self.field_at_rho(r, z, self.rho(r, z))
 
+    def f_at_normalized_flux(self, psi_n):
+        """Return signed R B_phi [T m] at the requested normalized flux."""
+        return np.interp(psi_n, self._f_nodes, self._f)
+
     def field_at_rho(self, r, z, rho):
-        toroidal = np.interp(np.asarray(rho)**2, self._f_nodes, self._f)
+        toroidal = self.f_at_normalized_flux(np.asarray(rho)**2)
         inside = np.isfinite(rho)
         radius = np.where(inside, r, np.nan)
         return (-self._evaluate(r, z, dz=1, inside=inside) / radius, toroidal / radius,
@@ -175,12 +179,24 @@ class GridEquilibrium:
             return tuple(np.full(n_points, x) for x in self.axis)
         if label == 1.0:
             return self.boundary.contour(n_points)
-        loops = []
-        for points in self._contours.lines(float(label**2)):
-            if len(points) < 4 or not np.array_equal(points[0], points[-1]):
-                continue
-            if PolygonBoundary(points[:, 0], points[:, 1]).contains(*self.axis):
-                loops.append(points)
+        def enclosing_loops(contours):
+            return [points for points in contours.lines(float(label**2))
+                    if len(points) >= 4 and np.array_equal(points[0], points[-1])
+                    and PolygonBoundary(points[:, 0], points[:, 1]).contains(*self.axis)]
+
+        loops = enclosing_loops(self._contours)
+        if not loops and label <= 0.1:
+            # A sub-grid axis extremum can enclose surfaces smaller than a
+            # native cell. Sample the same flux spline on a local finer grid.
+            z_knots, r_knots = self._spline.get_knots()
+            axes = []
+            for location, knots in zip(self.axis, (r_knots, z_knots)):
+                knots = np.unique(knots)
+                i = np.searchsorted(knots, location)
+                axes.append(np.linspace(knots[max(0, i - 3)], knots[min(len(knots) - 1, i + 2)], 129))
+            r, z = axes
+            local = (self._spline(z, r) - self.psi_axis) / self._delta_psi
+            loops = enclosing_loops(contourpy.contour_generator(x=r, y=z, z=local))
         if not loops:
             raise ValueError(f"No closed flux surface around the magnetic axis at rho={label:.4f}")
         return tuple(max(loops, key=lambda p: polygon_volume(*p.T)).T)
