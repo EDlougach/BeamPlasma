@@ -14,8 +14,15 @@ class DriftStopped(Exception):
 
 
 def drift_track(field, model, marker, spec, background, horizon, *, horizon_fraction=None, checkpoint=None,
-                progress=None):
-    """Return local residence samples and the energy remaining at termination."""
+                progress=None, rtol=2e-6, atol=1e-8, max_step_scale=1., diagnostics=None):
+    """Return local residence samples and the energy remaining at termination.
+
+    The defaults are used by Track. Smaller solver tolerances and step
+    scales support direct-reference convergence studies.
+    """
+    if not (np.isfinite(rtol) and rtol > 0 and np.isfinite(atol) and atol > 0
+            and 0 < max_step_scale <= 1):
+        raise ValueError("Direct GC requires positive tolerances and a max-step scale in (0, 1].")
     r, z, *direction = marker
     mass = physics.beam_mass_kg(spec.species)
     charge = physics.E_CHARGE
@@ -78,10 +85,16 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
 
     for event in (edge, thermal):
         event.terminal, event.direction = True, -1
+    def finish_at_birth(outcome):
+        if diagnostics is not None:
+            diagnostics.update(elapsed_s=0., accepted_steps=0, rhs_calls=0,
+                               terminal_kinetic_keV=energy_at(initial, strength))
+        return [], outcome, spec.Eb_keV, (r, z)
+
     if edge(0, initial) <= 0:
-        return [], "lcfs", spec.Eb_keV, (r, z)
+        return finish_at_birth("lcfs")
     if thermal(0, initial) <= 0:
-        return [], "thermal", spec.Eb_keV, (r, z)
+        return finish_at_birth("thermal")
     if horizon_fraction is not None:
         rho = volume_radius(initial)
         density = np.interp(rho, rho_grid, ne)
@@ -93,7 +106,7 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
             - physics.thermalization_time(density, temperature, cutoff, spec.species)
         ))
     if horizon == 0:
-        return [], "horizon", spec.Eb_keV, (r, z)
+        return finish_at_birth("horizon")
 
     def report_progress(t, _):
         # solve_ivp evaluates events at accepted steps, independently of rejected RHS trials.
@@ -102,8 +115,8 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
 
     events = (edge, thermal) if progress is None else (edge, thermal, report_progress)
     sol = solve_ivp(rhs, (0, horizon), initial, events=events, dense_output=True,
-                    max_step=0.5 * min(field.dr, field.dz) / speed * 10,
-                    rtol=2e-6, atol=1e-8)
+                    max_step=0.5 * min(field.dr, field.dz) / speed * 10 * max_step_scale,
+                    rtol=rtol, atol=atol)
     if not sol.success:
         raise ValueError(sol.message)
     if progress is not None:
@@ -127,5 +140,9 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
     # Close the energy ledger against the integrated Coulomb transfers.
     remaining = max(0., spec.Eb_keV - np.sum(sol.y[5:, -1]))
     outcome = "lcfs" if sol.t_events[0].size else "thermal" if sol.t_events[1].size else "horizon"
-    terminal = sol.y[:3, -1]
+    terminal = sol.y[:, -1]
+    if diagnostics is not None:
+        terminal_field = np.linalg.norm(field.magnetic(terminal[:3]))
+        diagnostics.update(elapsed_s=float(sol.t[-1]), accepted_steps=len(samples), rhs_calls=sol.nfev,
+                           terminal_kinetic_keV=energy_at(terminal, terminal_field))
     return samples, outcome, remaining, (np.hypot(*terminal[:2]), terminal[2])

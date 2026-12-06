@@ -23,7 +23,9 @@ def _finite_json(value):
     return value
 
 
-def _field_grid(model):
+def _field_grid(model, *, refinement=1):
+    if type(refinement) is not int or refinement < 1:
+        raise ValueError("Field-grid refinement must be a positive integer.")
     eq = model.equilibrium
     edge_r, edge_z = eq.boundary.contour()
     if hasattr(eq, "r_m"):
@@ -34,6 +36,10 @@ def _field_grid(model):
         r0, r1, z0, z1 = eq.boundary.bounds
         r, z = np.linspace(r0, r1, 129), np.linspace(z0, z1, 129)
         provenance, sampling = "reconstructed", "sampled_analytic_field"
+    if refinement > 1:
+        r, z = (np.interp(np.linspace(0, len(axis) - 1, (len(axis) - 1) * refinement + 1),
+                          np.arange(len(axis)), axis) for axis in (r, z))
+        sampling += "_refined"
     rr, zz = np.meshgrid(r, z)
     inside = eq.boundary.contains(rr, zz)
     trace_rho = eq.rho(rr, zz)
