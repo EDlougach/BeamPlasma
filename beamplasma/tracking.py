@@ -6,6 +6,7 @@ import numpy as np
 from hotjass import physics
 from hotjass.core import HotJassModel
 
+from .miller import MillerEquilibrium
 from .operating_point import EquilibriumModel, _BeamSource
 
 KEV_J = 1000 * physics.E_CHARGE
@@ -164,17 +165,21 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
     source = _BeamSource(model, config, model._beam_specs(), density,
                          lambda r: np.interp(r, op_rho, ne), retain_births=True, fixed_step=True,
                          ray_count=ray_count, step_m=step_m)
-    orbit_field = None
+    orbit_field = radial_lookup = None
+    radial_edges = np.linspace(0, 1, 41)
     if drift_horizon_fraction is not None or drift_horizon_s is not None:
         from .feedback import _field_grid
         from .orbits import OrbitField
+        from .track_drifts import VolumeRadiusLookup
 
-        orbit_field = OrbitField(_field_grid(model))
+        field_grid = _field_grid(model)
+        orbit_field = OrbitField(field_grid)
+        if drift_horizon_fraction != 0 and isinstance(model.equilibrium, MillerEquilibrium):
+            radial_lookup = VolumeRadiusLookup(field_grid, model, radial_edges)
     boundary = model.equilibrium.boundary
     r0, r1, z0, z1 = boundary.bounds
     r_edges, z_edges = np.linspace(r0, r1, 49), np.linspace(z0, z1, 49)
     volume = np.pi * np.outer(np.diff(z_edges), np.diff(r_edges**2))
-    radial_edges = np.linspace(0, 1, 41)
     shell_volume = model.plasma_volume() * np.diff(radial_edges**2)
     energy_edges = np.linspace(0, beam.beam_energy_keV, 57)
     pitch_edges = np.linspace(-1, 1, 49)
@@ -272,7 +277,8 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             try:
                 samples, outcome, remaining, terminal = drift_track(
                     orbit_field, model, marker, spec, (op_rho, ne, te, ti, fuel), drift_horizon_s,
-                    horizon_fraction=drift_horizon_fraction, checkpoint=checkpoint, progress=report_orbit)
+                    horizon_fraction=drift_horizon_fraction, checkpoint=checkpoint, progress=report_orbit,
+                    radial_lookup=radial_lookup)
             except DriftStopped:
                 outcomes[n] = "pending"
                 break
