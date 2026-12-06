@@ -83,6 +83,31 @@ def _path(equilibrium, r_birth, z_birth, direction, nodes=256):
     return path, "trapped"
 
 
+
+_ORBITS_PER_CLASS = 4
+_ORBIT_POINTS = 512
+
+
+def _gc_projection(samples, birth, axis):
+    """Classify an observed poloidal transit or mirror bounce within the GC horizon."""
+    positions = np.asarray([sample[:2] for sample in samples]).reshape(-1, 2)
+    if len(positions) < 2:
+        return None, positions
+    pitch = np.asarray([sample[4] for sample in samples])
+    # Ignore near-zero pitch when detecting a reversal at a mirror point.
+    resolved = np.flatnonzero(abs(pitch) >= .01)
+    reversals = resolved[1:][np.diff(np.signbit(pitch[resolved]))]
+    if reversals.size:
+        end = reversals[1] + 1 if reversals.size > 1 else len(positions)
+        return "trapped", np.vstack((birth, positions[:end]))
+    points = np.vstack((birth, positions))
+    r, z = (points - axis).T
+    angle = np.unwrap(np.arctan2(z, r))
+    transit = np.flatnonzero(abs(angle - angle[0]) >= 2 * np.pi)
+    if transit.size:
+        return "passing", points[:transit[0] + 1]
+    return None, points
+
 def phase_measure(edges, phase, distance):
     """Allocate poloidal transit distance to cells, skipping complete cycles."""
     length = edges[-1]
@@ -163,6 +188,16 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
     radial = np.zeros((2, len(shell_volume)))
     radial_heat = np.zeros_like(radial)
     moments = np.zeros((3, len(shell_volume)))
+    streaming = np.zeros((2, len(shell_volume)))
+    orbits = {"passing": [], "trapped": []}
+
+    def store_orbit(kind, points, index, spec):
+        if kind not in orbits or len(orbits[kind]) >= _ORBITS_PER_CLASS:
+            return
+        if len(points) > _ORBIT_POINTS:
+            points = points[np.linspace(0, len(points) - 1, _ORBIT_POINTS, dtype=int)]
+        orbits[kind].append(dict(rz_m=points, marker=index + 1, energy_keV=spec.Eb_keV))
+
     phase_space = np.zeros((len(energy_edges) - 1, len(pitch_edges) - 1))
     markers, component, rates = [], [], []
     for index, (spec, trace) in enumerate(source.components):
@@ -193,8 +228,12 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
     def snapshot(active_orbit=None):
         return dict(**grid, markers=markers[:, :2], component=np.asarray(component, dtype=int),
                     component_energy_keV=[spec.Eb_keV for spec in specs], outcomes=outcomes.copy(),
+                    raw_rate_s=rates[:, 0],
                     retained_rate_s=rates[:, 1], ray_count=source.ray_counts.get(0, 0),
                     radial_moments=moments / shell_volume,
+                    radial_parallel_flux=streaming[0] / shell_volume,
+                    radial_j_phi=streaming[1] / shell_volume,
+                    orbits={kind: tuple(paths) for kind, paths in orbits.items()},
                     drift_horizon_s=drift_horizon_s, drift_horizon_fraction=drift_horizon_fraction,
                     active_orbit=active_orbit,
                     peak_excursion=float(excursions.max(initial=0)),
@@ -241,6 +280,9 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                 outcomes[n] = "unresolved"
                 ledger["unresolved_W"] += weight * spec.Eb_keV * KEV_J
                 continue
+            if any(len(paths) < _ORBITS_PER_CLASS for paths in orbits.values()):
+                kind, projection = _gc_projection(samples, marker[:2], grid["axis"])
+                store_orbit(kind, projection, n, spec)
             for rr, zz, rho, energy, pitch, bphi, local_fuel, dt, de, di in samples:
                 cell = (_index(z_edges, zz), _index(r_edges, rr))
                 shell = _index(radial_edges, rho)
@@ -251,11 +293,14 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                 electron, ion = weight * KEV_J * np.array([de, di])
                 moments[:, shell] += (residence, parallel, perpendicular)
                 radial_heat[:, shell] += (electron, ion)
+                parallel_flux = residence * velocity * pitch
+                j_phi = physics.E_CHARGE * parallel_flux * bphi
+                streaming[:, shell] += (parallel_flux, j_phi)
                 dt_rate, dd_rate = _reaction_rates(plasma, spec, energy, local_fuel, velocity)
                 for key, amount in (
                     ("density", residence), ("p_parallel", parallel), ("p_perp", perpendicular),
                     ("electron_heat", electron), ("ion_heat", ion),
-                    ("j_phi", residence * physics.E_CHARGE * velocity * pitch * bphi),
+                    ("j_phi", j_phi),
                     ("fusion", residence * (dt_rate + dd_rate)),
                     ("torque", (electron + ion) / velocity * rr * pitch * bphi),
                 ):
@@ -284,6 +329,8 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             outcomes[n] = "unresolved"
             ledger["unresolved_W"] += weight * spec.Eb_keV * KEV_J
             continue
+        if kind in orbits and len(orbits[kind]) < _ORBITS_PER_CLASS:
+            store_orbit(kind, np.vstack((marker[:2], path[:, :2], marker[:2])), n, spec)
         radius = float(model.volume_radius(model.equilibrium.rho(r, z)))
         local_ne, local_te, local_ti, local_fuel = (np.interp(radius, op_rho, x) for x in (ne, te, ti, fuel))
         cutoff = min(spec.Eb_keV, max(float(local_ti), 1e-6))
@@ -302,10 +349,13 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             parallel = residence * 2 * energy * KEV_J * pitch**2
             perpendicular = residence * energy * KEV_J * (1 - pitch**2)
             moments[:, radial_bin] += (residence.sum(), parallel.sum(), perpendicular.sum())
+            parallel_flux = residence * speed * pitch
+            j_phi = physics.E_CHARGE * parallel_flux * bphi
+            streaming[:, radial_bin] += (parallel_flux.sum(), j_phi.sum())
             for key, values in (
                 ("density", residence), ("p_parallel", parallel), ("p_perp", perpendicular),
                 ("electron_heat", weight * de * KEV_J * share), ("ion_heat", weight * di * KEV_J * share),
-                ("j_phi", residence * physics.E_CHARGE * speed * pitch * bphi),
+                ("j_phi", j_phi),
                 ("fusion", residence * (dt_rate + dd_rate)),
                 ("torque", weight * (de + di) * KEV_J / speed * share * path[:, 0] * pitch * bphi),
             ):
