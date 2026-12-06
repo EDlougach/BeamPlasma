@@ -72,3 +72,13 @@ class FixedBoundaryTests(unittest.TestCase):
         self.assertLess(eq.diagnostics["relative_flux_fixed_point_residual"], 1e-6)
         np.testing.assert_allclose(eq.diagnostics["fit_residual_A_m2"], 0, atol=10)
         self.assertLess(eq.edge_max_residual, 0.004)
+
+    def test_current_fit_checks_the_reconstructed_field_after_convergence(self):
+        boundary = MillerBoundary(0.65, 0.35, 1.8, -0.25)
+        args = (boundary, [0, .5, 1], [50000, 25000, 0], [0, .33, .67, 1], [1e6, 9e5, 8e5])
+        options = dict(seed_current_A=250000, grid_size=65, tolerance=1e-4)
+        # This seed has nonpositive F² at an early iterate but recovers.
+        equilibrium = current_fit_equilibrium(*args, edge_f_T_m=.1, **options)
+        self.assertGreater(min(equilibrium.diagnostics["f_at_shell_edges_T_m"]), 0)
+        with self.assertRaisesRegex(ValueError, "converged fit gives F².*edge .*F.* must exceed"):
+            current_fit_equilibrium(*args, edge_f_T_m=.02, **options)

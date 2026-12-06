@@ -146,7 +146,7 @@ def _reaction_rates(plasma, spec, energy, fuel, speed):
 
 
 def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish,
-               ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None):
+               ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None, equilibrium=None):
     """Track a beamline. A fractional GC horizon scales the birth-local time to Ti."""
     if ray_count is not None and (type(ray_count) is not int or not 1 <= ray_count <= 1000):
         raise ValueError("Ray count must be an integer from 1 to 1000")
@@ -157,7 +157,7 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             raise ValueError("GC horizon fraction must be between 0 and 1")
         if drift_horizon_s is not None:
             raise ValueError("Specify only one GC horizon")
-    model = EquilibriumModel(HotJassModel(plasma, [beam]), provider)
+    model = EquilibriumModel(HotJassModel(plasma, [beam]), provider, equilibrium=equilibrium)
     op_rho, ne, te, ti, fuel = (np.asarray(x) for x in background)
     density = float(ne[0])
     config = model._tokamak_config()

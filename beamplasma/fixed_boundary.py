@@ -166,10 +166,11 @@ def _force_balance(grid, source, seed_current_A, max_iterations, tolerance, *, a
         if not np.isfinite(span) or sign * span <= 0:
             raise ValueError("Force-balance iteration lost its signed flux span")
         normalized = np.clip(1.0 - flux / span, 0.0, 1.0)
-        current, f_profile, diagnostics = source(normalized, span)
+        current, field = source(normalized, span)
         update = grid.solve(current)
         residual = float(np.max(np.abs(update - flux)) / abs(span))
         if residual <= tolerance:
+            f_profile, diagnostics = field()
             if audit is not None:
                 final_span = update[np.argmax(sign * update)]
                 diagnostics.update(audit(np.clip(1.0 - update / final_span, 0.0, 1.0), current))
@@ -198,7 +199,7 @@ def force_balance_equilibrium(boundary, psi_n, pressure_Pa, f_T_m, *, seed_curre
     def source(u, span):
         radius = grid.radius
         current = -(radius * dp(u) + 0.5 * df2(u) / (MU0 * radius)) / span
-        return current, f_out, {"source": "specified_p_and_F"}
+        return current, lambda: (f_out, {"source": "specified_p_and_F"})
 
     return _force_balance(grid, source, seed_current_A, max_iterations, tolerance)
 
@@ -234,17 +235,29 @@ def current_fit_equilibrium(boundary, psi_n, pressure_Pa, shell_edges, target_j_
         inverse_sum = np.bincount(shell, weights=reciprocal_r, minlength=target.size)
         coefficient = (target * count - pressure_sum) / inverse_sum
         current = pressure_current + coefficient[shell] * reciprocal_r
-        # F dF/dψ = μ0 * coefficient; dψ/du = -span.
+        return current, lambda: fitted_field(coefficient, span)
+
+    def fitted_field(coefficient, span):
+        # Only the current enters the flux iteration. Check signed F when
+        # reconstructing the field from the converged current fit.
         increments = -2.0 * span * MU0 * coefficient * np.diff(edges)
-        f2 = edge_f_T_m**2 - np.r_[np.cumsum(increments[::-1])[::-1], 0.0]
-        if np.any(f2 <= 0.0) or not np.isfinite(f2).all():
-            raise ValueError("Current fit yields nonpositive or nonfinite F²")
+        loss = np.r_[np.cumsum(increments[::-1])[::-1], 0.0]
+        f2 = edge_f_T_m**2 - loss
+        if not np.isfinite(f2).all():
+            raise ValueError("The converged fit gives nonfinite F². Check the pressure and current inputs.")
+        minimum = int(np.argmin(f2))
+        if f2[minimum] <= 0:
+            limit = np.sqrt(loss[minimum])
+            raise ValueError(
+                f"The converged fit gives F² = {f2[minimum]:.3g} (T m)² at ψₙ = {edges[minimum]:.3g}. "
+                f"For these pressure and current targets, edge |F| must exceed {limit:.4g} T m "
+                f"(set to {abs(edge_f_T_m):.4g} T m)."
+            )
         f = np.sign(edge_f_T_m) * np.sqrt(np.interp(np.linspace(0.0, 1.0, 513), edges, f2))
-        return current, f, {
+        return f, {
             "source": "fit_shell_mean_j_phi", "current_fit_coordinate": "psi_n",
             "shell_edges": edges.tolist(), "target_shell_j_phi_A_m2": target.tolist(),
-            "f_at_shell_edges_T_m": (
-                np.sign(edge_f_T_m) * np.sqrt(f2)).tolist(),
+            "f_at_shell_edges_T_m": (np.sign(edge_f_T_m) * np.sqrt(f2)).tolist(),
         }
 
     def audit(u, current):

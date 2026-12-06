@@ -138,6 +138,16 @@ class GridEquilibrium:
         self._edge_volume = polygon_volume(edge_r, edge_z)
         self._f_nodes = np.linspace(0.0, 1.0, self._f.size)
 
+    def __getstate__(self):
+        # The contour generator is rebuilt in spawned tracking workers.
+        state = self.__dict__.copy()
+        del state["_contours"]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._contours = contourpy.contour_generator(x=self.r_m, y=self.z_m, z=self._normalized)
+
     @property
     def axis_flux_residual(self):
         return self._axis_residual
