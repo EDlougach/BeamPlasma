@@ -5,6 +5,7 @@ from scipy.integrate import solve_ivp
 from hotjass import physics
 
 from .orbits import _basis
+from .track_averaging import OrbitAverager
 
 KEV_J = 1000 * physics.E_CHARGE
 
@@ -68,12 +69,14 @@ class VolumeRadiusLookup:
 
 
 def drift_track(field, model, marker, spec, background, horizon, *, horizon_fraction=None, checkpoint=None,
-                progress=None, rtol=2e-6, atol=1e-8, max_step_scale=1., diagnostics=None, radial_lookup=None):
+                progress=None, rtol=2e-6, atol=1e-8, max_step_scale=1., diagnostics=None, radial_lookup=None,
+                hybrid=False):
     """Return local residence samples and the energy remaining at termination.
 
     The defaults are used by Track. Smaller solver tolerances and step
     scales support direct-reference convergence studies. A screened radial
     lookup can supply interior profile coordinates when available.
+    The experimental hybrid mode reuses screened complete cycles.
     """
     if not (np.isfinite(rtol) and rtol > 0 and np.isfinite(atol) and atol > 0
             and 0 < max_step_scale <= 1):
@@ -93,7 +96,7 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
     mu = max(0., speed**2 - parallel**2) / (2 * strength)
     initial = np.r_[x, parallel, mu, 0., 0.]
     rho_grid, ne, te, ti, fuel = background
-    upper_cutoff = max(float(np.max(ti)), 1e-6) if radial_lookup is not None else np.inf
+    upper_cutoff = max(float(np.max(ti)), 1e-6) if radial_lookup is not None or hybrid else np.inf
 
     lookup_attempts = lookup_hits = 0
 
@@ -165,6 +168,8 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
             diagnostics.update(elapsed_s=0., accepted_steps=0, rhs_calls=0,
                                terminal_kinetic_keV=energy_at(initial, strength),
                                radial_lookup_attempts=0, radial_lookup_hits=0)
+            if hybrid:
+                diagnostics.update(averaged_cycles=0, averaging_blocks=0, direct_reason=outcome)
         return [], outcome, spec.Eb_keV, (r, z)
 
     if edge(0, initial) <= 0:
@@ -190,36 +195,113 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
         return 1.
 
     events = (edge, thermal) if progress is None else (edge, thermal, report_progress)
-    sol = solve_ivp(rhs, (0, horizon), initial, events=events, dense_output=True,
-                    max_step=0.5 * min(field.dr, field.dz) / speed * 10 * max_step_scale,
-                    rtol=rtol, atol=atol)
-    if not sol.success:
-        raise ValueError(sol.message)
-    if progress is not None:
-        progress("sampling", sol.t[-1], horizon)
-    if checkpoint is not None and not checkpoint():
-        raise DriftStopped
-    mid = sol.sol((sol.t[:-1] + sol.t[1:]) / 2).T
+    max_step = 0.5 * min(field.dr, field.dz) / speed * 10 * max_step_scale
     samples = []
-    for i, (state, dt, (de, di)) in enumerate(zip(mid, np.diff(sol.t), np.diff(sol.y[5:], axis=1).T)):
-        if checkpoint is not None and i % 128 == 0 and not checkpoint():
+
+    def integrate(start, limit, state, section=None):
+        active_events = events if section is None else (*events, section)
+        sol = solve_ivp(rhs, (start, limit), state, events=active_events,
+                        dense_output=True, max_step=max_step, rtol=rtol, atol=atol)
+        if not sol.success:
+            raise ValueError(sol.message)
+        return sol
+
+    def residence(sol):
+        if checkpoint is not None and not checkpoint():
             raise DriftStopped
-        radius, basis = _basis(state[:3])
-        b = field.magnetic(state[:3])
-        strength = np.linalg.norm(b)
-        energy = energy_at(state, strength)
-        pitch = np.clip(state[3] / physics.beam_velocity(energy, spec.species), -1, 1)
-        rho = volume_radius(state, preserve_shell=True)
-        local_fuel = np.interp(rho, rho_grid, fuel)
-        samples.append((radius, state[2], rho, energy, pitch, b @ basis[:, 1] / strength,
-                        local_fuel, dt, de, di))
+        if len(sol.t) < 2:
+            return []
+        mid = sol.sol((sol.t[:-1] + sol.t[1:]) / 2).T
+        values = []
+        for i, (state, dt, (de, di)) in enumerate(zip(mid, np.diff(sol.t), np.diff(sol.y[5:], axis=1).T)):
+            if checkpoint is not None and i % 128 == 0 and not checkpoint():
+                raise DriftStopped
+            radius, basis = _basis(state[:3])
+            b = field.magnetic(state[:3])
+            strength = np.linalg.norm(b)
+            energy = energy_at(state, strength)
+            pitch = np.clip(state[3] / physics.beam_velocity(energy, spec.species), -1, 1)
+            rho = volume_radius(state, preserve_shell=True)
+            local_fuel = np.interp(rho, rho_grid, fuel)
+            values.append((radius, state[2], rho, energy, pitch, b @ basis[:, 1] / strength,
+                           local_fuel, dt, de, di))
+        return values
+
+    elapsed, state = 0., initial
+    steps = averaged_cycles = averaging_blocks = 0
+    direct_reason = None
+    outcome = "horizon"
+    averager = pending = None
+    if hybrid:
+        if exact_volume_radius(r, z) >= .90:
+            direct_reason = "near-lcfs"
+        elif energy_at(initial, strength) <= 2 * upper_cutoff:
+            direct_reason = "near-thermal"
+        else:
+            velocity = rhs(0., initial)[:3]
+            averager = OrbitAverager(field, model.equilibrium, initial, velocity, charge / mass, max_step)
+
+    while elapsed < horizon:
+        section = averager.phase_return(elapsed) if averager is not None else None
+        # A long search without a well-defined phase return falls back to direct GC.
+        limit = min(horizon, elapsed + 25e-6) if section is not None else horizon
+        sol = integrate(elapsed, limit, state, section)
+        end_time, end = float(sol.t[-1]), sol.y[:, -1]
+        if progress is not None:
+            progress("sampling", end_time, horizon)
+        segment = residence(sol)
+        steps += len(segment)
+        crossing = "lcfs" if sol.t_events[0].size else "thermal" if sol.t_events[1].size else None
+        if averager is not None:
+            if crossing is not None:
+                direct_reason = crossing
+            elif sol.t_events[-1].size:
+                direct_reason = averager.observe(state, end, segment, end_time - elapsed)
+            else:
+                direct_reason = "partial-cycle" if end_time == horizon else "no-phase-return"
+        if pending is not None:
+            origin_time, origin_state, cycles, weighted = pending
+            pending = None
+            if direct_reason is not None:
+                # A verification cycle failed. Replay the candidate block directly,
+                # including any boundary or thermal crossing it may have skipped.
+                elapsed, state = origin_time, origin_state
+                averager = None
+                direct_reason = f"rejected-{direct_reason}"
+                continue
+            samples.extend(map(tuple, weighted))
+            averaged_cycles += cycles
+            averaging_blocks += 1
+        samples.extend(segment)
+        if crossing is not None:
+            outcome = crossing
+            elapsed, state = end_time, end
+            break
+        if averager is not None:
+            if direct_reason is None:
+                end_energy = energy_at(end, np.linalg.norm(field.magnetic(end[:3])))
+                leap = averager.skip(end, segment, end_energy, horizon - end_time, upper_cutoff, .5 * mass / KEV_J)
+                if leap is None:
+                    direct_reason = "partial-cycle" if horizon - end_time < 3.03 * averager.period else "drag-or-phase-guard"
+                else:
+                    cycles, duration, phase, weighted = leap
+                    pending = (end_time, end, cycles, weighted)
+                    end_time += duration
+                    end = np.r_[phase, end[5:] + weighted[:, 8:10].sum(axis=0)]
+                    if progress is not None:
+                        progress("integrating", end_time, horizon)
+            if direct_reason is not None:
+                averager = None
+        elapsed, state = end_time, end
+
     # Close the energy ledger against the integrated Coulomb transfers.
-    remaining = max(0., spec.Eb_keV - np.sum(sol.y[5:, -1]))
-    outcome = "lcfs" if sol.t_events[0].size else "thermal" if sol.t_events[1].size else "horizon"
-    terminal = sol.y[:, -1]
+    remaining = max(0., spec.Eb_keV - np.sum(state[5:]))
     if diagnostics is not None:
-        terminal_field = np.linalg.norm(field.magnetic(terminal[:3]))
-        diagnostics.update(elapsed_s=float(sol.t[-1]), accepted_steps=len(samples), rhs_calls=sol.nfev,
-                           terminal_kinetic_keV=energy_at(terminal, terminal_field),
+        terminal_field = np.linalg.norm(field.magnetic(state[:3]))
+        diagnostics.update(elapsed_s=elapsed, accepted_steps=steps, rhs_calls=calls,
+                           terminal_kinetic_keV=energy_at(state, terminal_field),
                            radial_lookup_attempts=lookup_attempts, radial_lookup_hits=lookup_hits)
-    return samples, outcome, remaining, (np.hypot(*terminal[:2]), terminal[2])
+        if hybrid:
+            diagnostics.update(averaged_cycles=averaged_cycles, averaging_blocks=averaging_blocks,
+                               direct_reason=direct_reason or "partial-cycle")
+    return samples, outcome, remaining, (np.hypot(*state[:2]), state[2])

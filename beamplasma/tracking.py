@@ -147,8 +147,11 @@ def _reaction_rates(plasma, spec, energy, fuel, speed):
 
 
 def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish,
-               ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None, equilibrium=None):
+               ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None, equilibrium=None,
+               hybrid_gc=False):
     """Track a beamline. A fractional GC horizon scales the birth-local time to Ti."""
+    if hybrid_gc and drift_horizon_fraction is None and drift_horizon_s is None:
+        raise ValueError("Hybrid GC requires a drift horizon")
     if ray_count is not None and (type(ray_count) is not int or not 1 <= ray_count <= 1000):
         raise ValueError("Ray count must be an integer from 1 to 1000")
     if drift_horizon_s is not None and (not np.isfinite(drift_horizon_s) or drift_horizon_s <= 0):
@@ -278,7 +281,7 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                 samples, outcome, remaining, terminal = drift_track(
                     orbit_field, model, marker, spec, (op_rho, ne, te, ti, fuel), drift_horizon_s,
                     horizon_fraction=drift_horizon_fraction, checkpoint=checkpoint, progress=report_orbit,
-                    radial_lookup=radial_lookup)
+                    radial_lookup=radial_lookup, hybrid=hybrid_gc)
             except DriftStopped:
                 outcomes[n] = "pending"
                 break
