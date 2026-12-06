@@ -58,7 +58,8 @@ class _CurrentSurfaces:
 
 
 class _BeamSource:
-    def __init__(self, model, config, beams, density, density_profile=None, background=None, retain_births=False, fixed_step=False):
+    def __init__(self, model, config, beams, density, density_profile=None, background=None, retain_births=False, fixed_step=False,
+                 ray_count=None, step_m=None):
         self.edges = model.trace.edges
         self.centres = (model.volume_radius(self.edges[:-1]) + model.volume_radius(self.edges[1:])) * 0.5
         self.shell_volume = model.trace.shell_volume_m3
@@ -66,12 +67,14 @@ class _BeamSource:
         self.cutoffs = []
         self.widths = []
         tracks = {}
+        self.ray_counts = {}
         for beam in beams:
             if beam.P_NB_W > 0.0 and beam.group not in tracks:
-                _, weights, rays = model.rays(beam)
+                _, weights, rays = model.rays(beam, ray_count=ray_count) if ray_count is not None else model.rays(beam)
+                self.ray_counts[beam.group] = len(rays)
                 tracks[beam.group] = model.trace.sample(
                     zip(rays, weights), model.post_radius,
-                    current_relative_sign=config.ip_sign * config.bt_sign, fixed_step=fixed_step,
+                    current_relative_sign=config.ip_sign * config.bt_sign, fixed_step=fixed_step, step_m=step_m,
                 )
             attenuation = (model.attenuation(beam, density) if density_profile is None else
                            model.attenuation(beam, density, density_profile))
@@ -228,9 +231,28 @@ class EquilibriumModel(HotJassModel):
                                                   geo.elongation, geo.triangularity,
                                                   self.plasma_volume()))
 
-    def rays(self, beam):
+    def rays(self, beam, *, ray_count=None):
         p = self.plasma
         du, dv, weights = physics.beam_ray_bundle(beam.width_m, beam.height_m, p.minor_radius)
+        if ray_count is not None and len(weights) > 1:
+            from scipy.special import ndtr, ndtri
+
+            q = (np.arange(ray_count) + .5) / ray_count
+            if ray_count == 1:
+                du = dv = np.zeros(1)
+            elif beam.width_m > 0 and beam.height_m > 0:
+                # Equal-mass radial quantiles of a truncated Gaussian in
+                # normalized aperture coordinates, with deterministic azimuth.
+                sigma_limit = physics.BEAM_EDGE_SIGMA
+                radius = np.sqrt(-2 * np.log1p(q * np.expm1(-.5 * sigma_limit**2))) / sigma_limit
+                angle = np.arange(ray_count) * np.pi * (3 - np.sqrt(5))
+                du = beam.width_m / 2 * radius * np.cos(angle)
+                dv = beam.height_m / 2 * radius * np.sin(angle)
+            else:
+                limit = physics.BEAM_EDGE_SIGMA
+                offset = ndtri(ndtr(-limit) + q * (ndtr(limit) - ndtr(-limit))) / (2 * limit)
+                du, dv = beam.width_m * offset, beam.height_m * offset
+            weights = np.full(ray_count, 1 / ray_count)
         tangent = p.major_radius if beam.tangent_R_m is None else beam.tangent_R_m
         tilt = beam.vertical_angle_deg
         direction = p.ip_sign if beam.co_current else -p.ip_sign

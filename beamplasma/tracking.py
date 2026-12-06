@@ -1,5 +1,7 @@
 """Deterministic fixed-surface beam-ion transport on a solved equilibrium."""
 
+from time import monotonic
+
 import numpy as np
 from hotjass import physics
 from hotjass.core import HotJassModel
@@ -106,14 +108,43 @@ def drag_bins(energy, cutoff, ne, te, species, bins=48):
     return np.column_stack((mid, dt, (top - bottom) * (1 - ion), (top - bottom) * ion))
 
 
-def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish):
-    """Track one beamline, including every energy component, on a frozen case."""
+def _reaction_rates(plasma, spec, energy, fuel, speed):
+    target = fuel * (plasma.tritium_fraction if spec.species == "D" else plasma.deuterium_fraction)
+    dt_rate = dd_rate = 0.0
+    if spec.species in ("D", "T") and target > 0:
+        dt_rate = target * physics.bosch_hale_dt_cross_section(
+            energy, cm_energy=plasma.cm_energy_correction) * speed
+    if spec.species == "D":
+        dd_rate = fuel * plasma.deuterium_fraction * physics.bosch_hale_dd_cross_section(
+            energy, cm_energy=plasma.cm_energy_correction) * speed
+    return dt_rate, dd_rate
+
+
+def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish,
+               ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None):
+    """Track a beamline. A fractional GC horizon scales the birth-local time to Ti."""
+    if ray_count is not None and (type(ray_count) is not int or not 1 <= ray_count <= 1000):
+        raise ValueError("Ray count must be an integer from 1 to 1000")
+    if drift_horizon_s is not None and (not np.isfinite(drift_horizon_s) or drift_horizon_s <= 0):
+        raise ValueError("GC horizon must be positive and finite")
+    if drift_horizon_fraction is not None:
+        if not np.isfinite(drift_horizon_fraction) or not 0 <= drift_horizon_fraction <= 1:
+            raise ValueError("GC horizon fraction must be between 0 and 1")
+        if drift_horizon_s is not None:
+            raise ValueError("Specify only one GC horizon")
     model = EquilibriumModel(HotJassModel(plasma, [beam]), provider)
     op_rho, ne, te, ti, fuel = (np.asarray(x) for x in background)
     density = float(ne[0])
     config = model._tokamak_config()
     source = _BeamSource(model, config, model._beam_specs(), density,
-                         lambda r: np.interp(r, op_rho, ne), retain_births=True, fixed_step=True)
+                         lambda r: np.interp(r, op_rho, ne), retain_births=True, fixed_step=True,
+                         ray_count=ray_count, step_m=step_m)
+    orbit_field = None
+    if drift_horizon_fraction is not None or drift_horizon_s is not None:
+        from .feedback import _field_grid
+        from .orbits import OrbitField
+
+        orbit_field = OrbitField(_field_grid(model))
     boundary = model.equilibrium.boundary
     r0, r1, z0, z1 = boundary.bounds
     r_edges, z_edges = np.linspace(r0, r1, 49), np.linspace(z0, z1, 49)
@@ -131,6 +162,7 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                "ion_heat", "thermalization", "j_phi", "fusion", "torque")}
     radial = np.zeros((2, len(shell_volume)))
     radial_heat = np.zeros_like(radial)
+    moments = np.zeros((3, len(shell_volume)))
     phase_space = np.zeros((len(energy_edges) - 1, len(pitch_edges) - 1))
     markers, component, rates = [], [], []
     for index, (spec, trace) in enumerate(source.components):
@@ -146,9 +178,10 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
     markers = np.asarray(markers).reshape(-1, 5)
     rates = np.asarray(rates).reshape(-1, 2)
     outcomes = np.full(len(markers), "pending", dtype="U9")
+    excursions = np.zeros(len(markers))
     specs = model._beam_specs()
     ledger = dict(retained_W=0.0, electron_W=0.0, ion_W=0.0, thermalization_W=0.0,
-                  unresolved_W=0.0, dt_reactions_s=0.0, dd_reactions_s=0.0)
+                  unresolved_W=0.0, lcfs_W=0.0, horizon_W=0.0, dt_reactions_s=0.0, dd_reactions_s=0.0)
     for n, (marker, weights) in enumerate(zip(markers, rates)):
         r, z = marker[:2]
         rho = float(model.volume_radius(model.equilibrium.rho(r, z)))
@@ -157,10 +190,14 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             fields[channel][row, col] += weight
         radial[:, _index(radial_edges, rho)] += weights
 
-    def snapshot():
+    def snapshot(active_orbit=None):
         return dict(**grid, markers=markers[:, :2], component=np.asarray(component, dtype=int),
                     component_energy_keV=[spec.Eb_keV for spec in specs], outcomes=outcomes.copy(),
-                    retained_rate_s=rates[:, 1],
+                    retained_rate_s=rates[:, 1], ray_count=source.ray_counts.get(0, 0),
+                    radial_moments=moments / shell_volume,
+                    drift_horizon_s=drift_horizon_s, drift_horizon_fraction=drift_horizon_fraction,
+                    active_orbit=active_orbit,
+                    peak_excursion=float(excursions.max(initial=0)),
                     fields={key: value / volume for key, value in fields.items()},
                     radial=radial / shell_volume, radial_heat=radial_heat / shell_volume,
                     phase_space=phase_space.copy(), ledger=dict(ledger))
@@ -168,6 +205,7 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
     ledger["retained_W"] = float(sum(weight * specs[i].Eb_keV * KEV_J
                                      for i, weight in zip(component, rates[:, 1])))
     publish(snapshot())
+    last_publish = monotonic()
     for n, (marker, index, weights) in enumerate(zip(markers, component, rates)):
         if not checkpoint():
             break
@@ -178,8 +216,68 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
             outcomes[n] = "rejected"
             continue
         outcomes[n] = "tracking"
-        if n % 8 == 0:
+        if n % 8 == 0 or (orbit_field is not None and (n == 1 or monotonic() - last_publish >= .4)):
             publish(snapshot())
+            last_publish = monotonic()
+        if orbit_field is not None:
+            from .track_drifts import DriftStopped, drift_track
+
+            def report_orbit(stage, elapsed, horizon):
+                nonlocal last_publish
+                now = monotonic()
+                if stage != "integrating" or now - last_publish >= .75:
+                    publish(snapshot(dict(marker=n + 1, energy_keV=spec.Eb_keV, stage=stage,
+                                          elapsed_s=elapsed, horizon_s=horizon)))
+                    last_publish = now
+
+            try:
+                samples, outcome, remaining, terminal = drift_track(
+                    orbit_field, model, marker, spec, (op_rho, ne, te, ti, fuel), drift_horizon_s,
+                    horizon_fraction=drift_horizon_fraction, checkpoint=checkpoint, progress=report_orbit)
+            except DriftStopped:
+                outcomes[n] = "pending"
+                break
+            except ValueError:
+                outcomes[n] = "unresolved"
+                ledger["unresolved_W"] += weight * spec.Eb_keV * KEV_J
+                continue
+            for rr, zz, rho, energy, pitch, bphi, local_fuel, dt, de, di in samples:
+                cell = (_index(z_edges, zz), _index(r_edges, rr))
+                shell = _index(radial_edges, rho)
+                residence = weight * dt
+                velocity = physics.beam_velocity(energy, spec.species)
+                parallel = 2 * residence * energy * KEV_J * pitch**2
+                perpendicular = residence * energy * KEV_J * (1 - pitch**2)
+                electron, ion = weight * KEV_J * np.array([de, di])
+                moments[:, shell] += (residence, parallel, perpendicular)
+                radial_heat[:, shell] += (electron, ion)
+                dt_rate, dd_rate = _reaction_rates(plasma, spec, energy, local_fuel, velocity)
+                for key, amount in (
+                    ("density", residence), ("p_parallel", parallel), ("p_perp", perpendicular),
+                    ("electron_heat", electron), ("ion_heat", ion),
+                    ("j_phi", residence * physics.E_CHARGE * velocity * pitch * bphi),
+                    ("fusion", residence * (dt_rate + dd_rate)),
+                    ("torque", (electron + ion) / velocity * rr * pitch * bphi),
+                ):
+                    fields[key][cell] += amount
+                ledger["electron_W"] += electron
+                ledger["ion_W"] += ion
+                ledger["dt_reactions_s"] += dt_rate * residence
+                ledger["dd_reactions_s"] += dd_rate * residence
+                phase_space[_index(energy_edges, energy), _index(pitch_edges, pitch)] += residence
+            remainder_W = weight * remaining * KEV_J
+            birth_rho = float(model.volume_radius(model.equilibrium.rho(r, z)))
+            excursions[n] = max((abs(sample[2] - birth_rho) for sample in samples), default=0.)
+            if outcome == "lcfs":
+                excursions[n] = max(excursions[n], 1 - birth_rho)
+            if outcome == "thermal":
+                rr, zz = terminal
+                fields["thermalization"][_index(z_edges, zz), _index(r_edges, rr)] += remainder_W
+                ledger["thermalization_W"] += remainder_W
+            else:
+                ledger[f"{outcome}_W"] += remainder_W
+            outcomes[n] = outcome
+            continue
         try:
             path, kind = _path(model.equilibrium, r, z, np.asarray(direction))
         except ValueError:
@@ -195,22 +293,17 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
         pitch, bphi, metric = path[:, 2:].T
         edges = np.r_[0.0, np.cumsum(metric)]
         phase = 0.0
-        target_dt = local_fuel * (plasma.tritium_fraction if spec.species == "D" else plasma.deuterium_fraction)
         for energy, dt, de, di in drag_bins(spec.Eb_keV, cutoff, local_ne, local_te, spec.species):
             speed = physics.beam_velocity(energy, spec.species)
             distance, phase = phase_measure(edges, phase, speed * dt)
             share = distance / (speed * dt)
             residence = weight * dt * share
-            dt_rate = dd_rate = 0.0
-            if spec.species in ("D", "T") and target_dt > 0:
-                dt_rate = target_dt * physics.bosch_hale_dt_cross_section(
-                    energy, cm_energy=plasma.cm_energy_correction) * speed
-            if spec.species == "D":
-                dd_rate = local_fuel * plasma.deuterium_fraction * physics.bosch_hale_dd_cross_section(
-                    energy, cm_energy=plasma.cm_energy_correction) * speed
+            dt_rate, dd_rate = _reaction_rates(plasma, spec, energy, local_fuel, speed)
+            parallel = residence * 2 * energy * KEV_J * pitch**2
+            perpendicular = residence * energy * KEV_J * (1 - pitch**2)
+            moments[:, radial_bin] += (residence.sum(), parallel.sum(), perpendicular.sum())
             for key, values in (
-                ("density", residence), ("p_parallel", residence * 2 * energy * KEV_J * pitch**2),
-                ("p_perp", residence * energy * KEV_J * (1 - pitch**2)),
+                ("density", residence), ("p_parallel", parallel), ("p_perp", perpendicular),
                 ("electron_heat", weight * de * KEV_J * share), ("ion_heat", weight * di * KEV_J * share),
                 ("j_phi", residence * physics.E_CHARGE * speed * pitch * bphi),
                 ("fusion", residence * (dt_rate + dd_rate)),

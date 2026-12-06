@@ -107,8 +107,11 @@ class FluxTrace:
         plasma = boundary.contains(*ray.position((cuts[1:] + cuts[:-1]) * 0.5))
         return list(zip(cuts[:-1][plasma], cuts[1:][plasma])), post
 
-    def sample(self, rays, centrepost_radius=0.0, *, current_relative_sign=1, fixed_step=False):
+    def sample(self, rays, centrepost_radius=0.0, *, current_relative_sign=1, fixed_step=False, step_m=None):
         """Trace weighted rays once for reuse across energy components."""
+        step = self._step if step_m is None else step_m
+        if not np.isfinite(step) or step <= 0:
+            raise ValueError("Birth step must be positive and finite")
         tracks = []
         weight_sum = 0.0
         for ray, weight in rays:
@@ -119,9 +122,9 @@ class FluxTrace:
                 continue
             intervals, post = self.intervals(ray, centrepost_radius)
             if fixed_step:
-                grids = [np.r_[np.arange(start, end, self._step), end] for start, end in intervals]
+                grids = [np.r_[np.arange(start, end, step), end] for start, end in intervals]
             else:
-                grids = [np.linspace(start, end, max(1, int(np.ceil((end - start) / self._step))) + 1)
+                grids = [np.linspace(start, end, max(1, int(np.ceil((end - start) / step))) + 1)
                          for start, end in intervals]
             ds = np.concatenate([np.diff(grid) for grid in grids]) if grids else np.empty(0)
             distance = (np.concatenate([(grid[1:] + grid[:-1]) * 0.5 for grid in grids])
