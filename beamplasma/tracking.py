@@ -1,5 +1,7 @@
 """Deterministic fixed-surface beam-ion transport on a solved equilibrium."""
 
+from collections import Counter
+from importlib.metadata import version
 from time import monotonic
 
 import numpy as np
@@ -146,6 +148,9 @@ def _reaction_rates(plasma, spec, energy, fuel, speed):
     return dt_rate, dd_rate
 
 
+GC_TRACKING_METHODS = ("direct_gc", "hybrid_gc")
+
+
 def track_beam(plasma, beam, provider, background, capture_fractions=None, *, checkpoint, publish,
                ray_count=None, step_m=None, drift_horizon_s=None, drift_horizon_fraction=None, equilibrium=None,
                hybrid_gc=False):
@@ -169,16 +174,28 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                          lambda r: np.interp(r, op_rho, ne), retain_births=True, fixed_step=True,
                          ray_count=ray_count, step_m=step_m)
     orbit_field = radial_lookup = None
+    gc_tracking = None
+    averaged_markers = averaged_cycles = 0
+    fallback_reasons = Counter()
     radial_edges = np.linspace(0, 1, 41)
     if drift_horizon_fraction is not None or drift_horizon_s is not None:
         from .feedback import _field_grid
         from .orbits import OrbitField
-        from .track_drifts import VolumeRadiusLookup
+        from .track_averaging import OrbitAverager
+        from .track_drifts import DEFAULT_ATOL, DEFAULT_MAX_STEP_SCALE, DEFAULT_RTOL, VolumeRadiusLookup
 
         field_grid = _field_grid(model)
         orbit_field = OrbitField(field_grid)
         if drift_horizon_fraction != 0 and isinstance(model.equilibrium, MillerEquilibrium):
             radial_lookup = VolumeRadiusLookup(field_grid, model, radial_edges)
+        settings = dict(beamplasma_version=version("beamplasma"), rtol=DEFAULT_RTOL, atol=DEFAULT_ATOL,
+                        max_step_scale=DEFAULT_MAX_STEP_SCALE, ray_count=ray_count,
+                        birth_step_m=None if step_m is None else float(step_m),
+                        radial_lookup="screened_miller" if radial_lookup is not None else "exact")
+        if hybrid_gc:
+            settings.update(max_cycles_per_block=OrbitAverager.MAX_CYCLES_PER_BLOCK,
+                            max_energy_change_fraction=OrbitAverager.MAX_ENERGY_CHANGE_FRACTION)
+        gc_tracking = dict(method="hybrid_gc" if hybrid_gc else "direct_gc", settings=settings)
     boundary = model.equilibrium.boundary
     r0, r1, z0, z1 = boundary.bounds
     r_edges, z_edges = np.linspace(r0, r1, 49), np.linspace(z0, z1, 49)
@@ -234,6 +251,10 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
         radial[:, _index(radial_edges, rho)] += weights
 
     def snapshot(active_orbit=None):
+        tracking = gc_tracking
+        if hybrid_gc:
+            tracking = dict(gc_tracking, averaged_markers=averaged_markers, averaged_cycles=averaged_cycles,
+                            fallback_reasons=dict(fallback_reasons))
         return dict(**grid, markers=markers[:, :2], component=np.asarray(component, dtype=int),
                     component_energy_keV=[spec.Eb_keV for spec in specs], outcomes=outcomes.copy(),
                     raw_rate_s=rates[:, 0],
@@ -243,7 +264,7 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                     radial_j_phi=streaming[1] / shell_volume,
                     orbits={kind: tuple(paths) for kind, paths in orbits.items()},
                     drift_horizon_s=drift_horizon_s, drift_horizon_fraction=drift_horizon_fraction,
-                    active_orbit=active_orbit,
+                    active_orbit=active_orbit, gc_tracking=tracking,
                     peak_excursion=float(excursions.max(initial=0)),
                     fields={key: value / volume for key, value in fields.items()},
                     radial=radial / shell_volume, radial_heat=radial_heat / shell_volume,
@@ -269,19 +290,23 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
         if orbit_field is not None:
             from .track_drifts import DriftStopped, drift_track
 
+            last_stage = None
+
             def report_orbit(stage, elapsed, horizon):
-                nonlocal last_publish
+                nonlocal last_publish, last_stage
                 now = monotonic()
-                if stage != "integrating" or now - last_publish >= .75:
+                if stage != last_stage or now - last_publish >= .75:
                     publish(snapshot(dict(marker=n + 1, energy_keV=spec.Eb_keV, stage=stage,
                                           elapsed_s=elapsed, horizon_s=horizon)))
                     last_publish = now
+                    last_stage = stage
 
+            diagnostics = {} if hybrid_gc else None
             try:
                 samples, outcome, remaining, terminal = drift_track(
                     orbit_field, model, marker, spec, (op_rho, ne, te, ti, fuel), drift_horizon_s,
                     horizon_fraction=drift_horizon_fraction, checkpoint=checkpoint, progress=report_orbit,
-                    radial_lookup=radial_lookup, hybrid=hybrid_gc)
+                    radial_lookup=radial_lookup, hybrid=hybrid_gc, diagnostics=diagnostics)
             except DriftStopped:
                 outcomes[n] = "pending"
                 break
@@ -289,6 +314,13 @@ def track_beam(plasma, beam, provider, background, capture_fractions=None, *, ch
                 outcomes[n] = "unresolved"
                 ledger["unresolved_W"] += weight * spec.Eb_keV * KEV_J
                 continue
+            if diagnostics is not None:
+                cycles = diagnostics["averaged_cycles"]
+                reason = diagnostics["direct_reason"]
+                averaged_markers += cycles > 0
+                averaged_cycles += cycles
+                if not cycles or reason != "partial-cycle":
+                    fallback_reasons[reason] += 1
             if any(len(paths) < _ORBITS_PER_CLASS for paths in orbits.values()):
                 kind, projection = _gc_projection(samples, marker[:2], grid["axis"])
                 store_orbit(kind, projection, n, spec)

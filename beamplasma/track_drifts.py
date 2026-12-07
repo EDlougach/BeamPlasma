@@ -8,6 +8,9 @@ from .orbits import _basis
 from .track_averaging import OrbitAverager
 
 KEV_J = 1000 * physics.E_CHARGE
+DEFAULT_RTOL = 2e-6
+DEFAULT_ATOL = 1e-8
+DEFAULT_MAX_STEP_SCALE = 1.
 
 
 class DriftStopped(Exception):
@@ -69,7 +72,8 @@ class VolumeRadiusLookup:
 
 
 def drift_track(field, model, marker, spec, background, horizon, *, horizon_fraction=None, checkpoint=None,
-                progress=None, rtol=2e-6, atol=1e-8, max_step_scale=1., diagnostics=None, radial_lookup=None,
+                progress=None, rtol=DEFAULT_RTOL, atol=DEFAULT_ATOL, max_step_scale=DEFAULT_MAX_STEP_SCALE,
+                diagnostics=None, radial_lookup=None,
                 hybrid=False):
     """Return local residence samples and the energy remaining at termination.
 
@@ -189,9 +193,11 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
     if horizon == 0:
         return finish_at_birth("horizon")
 
+    integration_stage = "integrating"
+
     def report_progress(t, _):
         # solve_ivp evaluates events at accepted steps, independently of rejected RHS trials.
-        progress("integrating", t, horizon)
+        progress(integration_stage, t, horizon)
         return 1.
 
     events = (edge, thermal) if progress is None else (edge, thermal, report_progress)
@@ -243,6 +249,10 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
 
     while elapsed < horizon:
         section = averager.phase_return(elapsed) if averager is not None else None
+        if hybrid:
+            integration_stage = "tracing" if section is not None else "direct"
+            if direct_reason and direct_reason != "partial-cycle":
+                integration_stage = f"direct:{direct_reason}"
         # A long search without a well-defined phase return falls back to direct GC.
         limit = min(horizon, elapsed + 25e-6) if section is not None else horizon
         sol = integrate(elapsed, limit, state, section)
@@ -289,7 +299,7 @@ def drift_track(field, model, marker, spec, background, horizon, *, horizon_frac
                     end_time += duration
                     end = np.r_[phase, end[5:] + weighted[:, 8:10].sum(axis=0)]
                     if progress is not None:
-                        progress("integrating", end_time, horizon)
+                        progress("averaging", end_time, horizon)
             if direct_reason is not None:
                 averager = None
         elapsed, state = end_time, end

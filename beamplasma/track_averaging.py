@@ -7,6 +7,9 @@ from scipy.optimize import brentq
 class OrbitAverager:
     """Trace phase returns and advance slow drag variables in bounded blocks."""
 
+    MAX_CYCLES_PER_BLOCK = 32
+    MAX_ENERGY_CHANGE_FRACTION = .015
+
     def __init__(self, field, equilibrium, initial, velocity, charge_over_mass, max_step):
         self.field = field
         self.equilibrium = equilibrium
@@ -106,11 +109,11 @@ class OrbitAverager:
         loss = electron + ion
         # Cap a block at 1.5% kinetic energy change. Keep one direct
         # period in reserve and stay well above every thermal cutoff.
-        if not (energy > 2 * cutoff and 0 <= loss < .015 * energy):
+        if not (energy > 2 * cutoff and 0 <= loss < self.MAX_ENERGY_CHANGE_FRACTION * energy):
             return None
-        max_cycles = min(32, int(remaining_time / (1.01 * self.period)) - 1)
+        max_cycles = min(self.MAX_CYCLES_PER_BLOCK, int(remaining_time / (1.01 * self.period)) - 1)
         if loss:
-            max_cycles = min(max_cycles, int(.015 * energy / loss))
+            max_cycles = min(max_cycles, int(self.MAX_ENERGY_CHANGE_FRACTION * energy / loss))
         if max_cycles < 2:
             return None
 

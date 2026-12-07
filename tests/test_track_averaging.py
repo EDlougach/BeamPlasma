@@ -29,18 +29,21 @@ class HybridTrackingTests(unittest.TestCase):
         self.background = np.array([[0., 1.], [1e17, 1e17], [4., 4.], [1., 1.], [1e17, 1e17]])
         self.speed = physics.beam_velocity(self.spec.Eb_keV, self.spec.species)
 
-    def run_marker(self, radius, horizon, hybrid):
+    def run_marker(self, radius, horizon, hybrid, *, progress=None):
         stats = {}
         samples, outcome, remaining, point = drift_track(
             self.field, self.model, (2. + radius, 0., 0., 0., 1.), self.spec, self.background,
-            horizon, hybrid=hybrid, diagnostics=stats,
+            horizon, hybrid=hybrid, diagnostics=stats, progress=progress,
         )
         return np.asarray(samples), outcome, remaining, point, stats
 
     def test_complete_cycle_weights_and_partial_final_cycle(self):
         horizon = 72.3 * 2 * np.pi * .404 / self.speed
         direct, reference, e_ref, ref_rz, ref_stats = self.run_marker(.404, horizon, False)
-        hybrid, outcome, energy, rz, stats = self.run_marker(.404, horizon, True)
+        stages = set()
+        hybrid, outcome, energy, rz, stats = self.run_marker(
+            .404, horizon, True, progress=lambda stage, *_: stages.add(stage))
+        self.assertTrue({"tracing", "averaging", "direct", "sampling"} <= stages)
         self.assertEqual(outcome, reference)
         self.assertGreater(stats["averaged_cycles"], 60)
         self.assertLess(stats["rhs_calls"], ref_stats["rhs_calls"] / 10)
